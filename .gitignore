@@ -1,0 +1,23 @@
+ContextFiles/
+AGENTS.md
+
+# файлы python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+backend/.env
+backend/uploads/
+*.egg-info/
+sverkadoc.db
+data/
+# файлы интерфейса
+frontend/node_modules/
+frontend/dist/
+frontend/.env.local
+
+# локальные файлы и инструменты
+.DS_Store
+/frontend/test-results/
+/frontend/playwright-report/

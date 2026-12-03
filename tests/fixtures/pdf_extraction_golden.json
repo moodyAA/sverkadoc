@@ -1,0 +1,33 @@
+{
+  "source": "контрольный набор pdf проекта",
+  "precision_recall_minimum": 0.95,
+  "bbox_row_hit_rate_minimum": 0.9,
+  "sets": {
+    "pd-check.pdf": {
+      "rows": [
+        {"mark": "КЖ-1", "name": "Плита перекрытия", "quantity": 12, "unit": "шт", "baseline_y": 452},
+        {"mark": "КЖ-2", "name": "Колонна железобетонная", "quantity": 8, "unit": "шт", "baseline_y": 422},
+        {"mark": "КЖ-3", "name": "Балка", "quantity": 4, "unit": "шт", "baseline_y": 392},
+        {"mark": "КЖ-5", "name": "Лестничный марш", "quantity": 2, "unit": "шт", "baseline_y": 362},
+        {"mark": "КЖ-6", "name": "Лестничный марш", "quantity": 2, "unit": "шт", "baseline_y": 332},
+        {"mark": "КЖ-6", "name": "Площадка лестницы", "quantity": 2, "unit": "шт", "baseline_y": 302}
+      ]
+    },
+    "rd-check.pdf": {
+      "rows": [
+        {"mark": "КЖ-1", "name": "Плита перекрытия", "quantity": 10, "unit": "шт", "baseline_y": 452},
+        {"mark": "КЖ-2", "name": "Колонна железобетонная", "quantity": 8, "unit": "шт", "baseline_y": 422},
+        {"mark": "КЖ-3", "name": "Балка", "quantity": 4, "unit": "шт", "baseline_y": 392},
+        {"mark": "КЖ-4", "name": "Перемычка", "quantity": 6, "unit": "шт", "baseline_y": 362},
+        {"mark": "КЖ-6", "name": "Лестничный марш", "quantity": 2, "unit": "шт", "baseline_y": 332},
+        {"mark": "КЖ-6", "name": "Площадка лестницы", "quantity": 2, "unit": "шт", "baseline_y": 302}
+      ]
+    }
+  },
+  "expected_findings": [
+    {"mark": "КЖ-1", "type": "parameter_mismatch", "field": "quantity", "expected": "12.0", "actual": "10.0"},
+    {"mark": "КЖ-4", "type": "extra"},
+    {"mark": "КЖ-5", "type": "missing"},
+    {"mark": "КЖ-6", "type": "ambiguous_match"}
+  ]
+}

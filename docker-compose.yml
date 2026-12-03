@@ -1,0 +1,41 @@
+services:
+  db:
+    profiles: ["docker-db"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sverkadoc
+      POSTGRES_USER: sverkadoc
+      POSTGRES_PASSWORD: sverkadoc
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sverkadoc -d sverkadoc"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://root@host.docker.internal:5432/sverkadoc}
+      STORAGE_DIR: /app/data/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - app_data:/app/data
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: /api/v1
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+
+volumes:
+  postgres_data:
+  app_data:
