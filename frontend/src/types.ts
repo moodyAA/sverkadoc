@@ -20,6 +20,7 @@ export interface DocumentSet {
   id: string;
   type: DocumentSetType;
   file_count: number;
+  file_names: string[];
   sheet_count: number;
   created_at?: string;
 }

@@ -1,19 +1,27 @@
 import {
   FormEvent,
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
+import { GlobalWorkerOptions, getDocument, type RenderTask } from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, ApiError } from "./api";
 import type {
   ComparisonRun,
   Discrepancy,
+  DocumentSet,
   DocumentSetType,
   Job,
   Position,
@@ -23,6 +31,24 @@ import type {
 } from "./types";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const selectedProjectStorageKey = "sverkadoc-selected-project";
+
+function readSelectedProject(): Project | null {
+  try {
+    const stored = window.localStorage.getItem(selectedProjectStorageKey);
+    if (!stored) return null;
+    const project = JSON.parse(stored) as Project;
+    return typeof project.id === "string"
+      && typeof project.name === "string"
+      && typeof project.created_at === "string"
+      && (project.archived_at === null || typeof project.archived_at === "string")
+      ? project
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 const jobLabel: Record<Job["status"], string> = {
   queued: "В очереди",
@@ -46,18 +72,38 @@ const fieldLabel: Record<string, string> = {
   unit: "единица измерения",
 };
 
+type SourceSide = "left" | "right";
+
+const sourceSideLabel: Record<SourceSide, "ПД" | "РД"> = { left: "ПД", right: "РД" };
+
+type DiscrepancySelection = { item: Discrepancy; side: SourceSide };
+type PreviewPair = Pick<Discrepancy, "left_position" | "right_position">;
+
 function positionSummaryLabel(position: Discrepancy["left_position"]): string {
   if (!position) return "Нет позиции";
   return [position.mark, position.name].filter(Boolean).join(" · ") || "Позиция без марки";
+}
+
+function fileCountLabel(count: number): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  const word = mod100 >= 11 && mod100 <= 14 ? "файлов" : mod10 === 1 ? "файл" : mod10 >= 2 && mod10 <= 4 ? "файла" : "файлов";
+  return `${count} ${word}`;
+}
+
+function comparisonValue(field: string | null, value: string | null, unit?: string | null) {
+  if (value === null) return "—";
+  if (field !== "quantity") return value;
+  return [value.replace(".", ","), unit].filter(Boolean).join(" ");
 }
 
 function ErrorMessage({ error }: { error: unknown }) {
   const message =
     error instanceof Error ? error.message : "Произошла неизвестная ошибка";
   return (
-    <p className="notice notice-error" role="alert">
-      {message}
-    </p>
+    <Alert variant="destructive" className="notice notice-error">
+      <AlertDescription>{message}</AlertDescription>
+    </Alert>
   );
 }
 
@@ -105,9 +151,7 @@ function JobProgress({
         <strong>{jobLabel[job.status]}</strong>
         <span>{job.progress}%</span>
       </div>
-      <progress value={job.progress} max="100">
-        {job.progress}%
-      </progress>
+      <Progress value={job.progress} aria-label={`Обработка: ${job.progress}%`} />
       <span>{job.message}</span>
     </div>
   );
@@ -141,7 +185,6 @@ function PositionReviewRow({
       void client.invalidateQueries({ queryKey: ["positions", projectId] });
     },
   });
-  const confidence = position.confidence ?? 0;
   const reviewStatus = position.review_status ?? "needs_review";
   const save = () => {
     const parsedQuantity = values.quantity.trim() ? Number(values.quantity.replace(",", ".")) : null;
@@ -163,7 +206,9 @@ function PositionReviewRow({
     <li className={`position-review-row${reviewStatus === "excluded" ? " position-excluded" : ""}`}>
       <div className="position-review-heading">
         <strong>{position.mark || "Без марки"} · {position.name}</strong>
-        <span className={`confidence ${confidence < 0.75 ? "confidence-low" : ""}`}>Уверенность {Math.round(confidence * 100)}%</span>
+        {reviewStatus === "needs_review" && (position.confidence ?? 0) < 0.75 && (
+          <span className="status status-pending">Проверьте извлечение</span>
+        )}
       </div>
       <p className="position-review-values">
         {[position.material, position.size, position.quantity !== null ? `${position.quantity} ${position.unit ?? ""}`.trim() : position.unit]
@@ -255,7 +300,7 @@ function PositionReviewPanel({
   const sheetById = new Map((sheets.data ?? []).map((sheet) => [sheet.id, sheet]));
   const visiblePositions = (positions.data ?? []).filter((item) => item.review_status !== "excluded");
   const excludedPositions = (positions.data ?? []).filter((item) => item.review_status === "excluded");
-  const needsReviewCount = visiblePositions.filter((item) => item.review_status === "needs_review" || (item.confidence ?? 0) < 0.75).length;
+  const needsReviewCount = visiblePositions.filter((item) => item.review_status === "needs_review").length;
 
   return (
     <section className="panel extraction-report" aria-labelledby="position-review-title">
@@ -319,29 +364,52 @@ function PositionReviewPanel({
 function ProjectSidebar({
   selected,
   onSelect,
+  createInputRef,
 }: {
   selected: Project | null;
   onSelect: (project: Project | null) => void;
+  createInputRef: Ref<HTMLInputElement>;
 }) {
   const client = useQueryClient();
   const [name, setName] = useState("");
   const [projectFilter, setProjectFilter] = useState<"active" | "archived">("active");
+  const [filterOpen, setFilterOpen] = useState(false);
   const [openMenuProjectId, setOpenMenuProjectId] = useState<string | null>(null);
   const [renameProjectId, setRenameProjectId] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
   const [deleteProjectId, setDeleteProjectId] = useState<string | null>(null);
+  const [collapsedAfterAction, setCollapsedAfterAction] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const projectMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const projects = useQuery({
     queryKey: ["projects"],
     queryFn: api.listProjects,
   });
+  const sidebarPinned = filterOpen || Boolean(openMenuProjectId || renameProjectId || deleteProjectId);
+
+  function closeProjectActions() {
+    setOpenMenuProjectId(null);
+    setRenameProjectId(null);
+    setRenameName("");
+    setDeleteProjectId(null);
+  }
+
+  function collapseAfterProjectSelection() {
+    closeProjectActions();
+    setCollapsedAfterAction(true);
+    const activeElement = document.activeElement;
+    if (activeElement instanceof HTMLElement && sidebarRef.current?.contains(activeElement)) {
+      activeElement.blur();
+    }
+  }
   const createProject = useMutation({
     mutationFn: api.createProject,
     onSuccess: async (project) => {
       await client.invalidateQueries({ queryKey: ["projects"] });
       onSelect(project);
       setName("");
+      collapseAfterProjectSelection();
     },
   });
   const deleteProject = useMutation({
@@ -377,6 +445,16 @@ function ProjectSidebar({
   );
 
   useEffect(() => {
+    if (!selected || !projects.data) return;
+    const latestProject = projects.data.find((project) => project.id === selected.id);
+    if (!latestProject || latestProject.archived_at) {
+      onSelect(null);
+    } else if (latestProject.name !== selected.name || latestProject.created_at !== selected.created_at) {
+      onSelect(latestProject);
+    }
+  }, [onSelect, projects.data, selected]);
+
+  useEffect(() => {
     if (!openMenuProjectId) return;
     projectMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -385,23 +463,16 @@ function ProjectSidebar({
         projectMenuTriggerRef.current?.focus();
       }
     };
-    const closeOnOutsideClick = (event: MouseEvent) => {
-      if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
-        setOpenMenuProjectId(null);
-      }
-    };
-    const closeOnFocusOutside = (event: FocusEvent) => {
+    const closeOnOutsideClick = (event: PointerEvent) => {
       if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
         setOpenMenuProjectId(null);
       }
     };
     document.addEventListener("keydown", closeOnEscape);
-    document.addEventListener("mousedown", closeOnOutsideClick);
-    document.addEventListener("focusin", closeOnFocusOutside);
+    document.addEventListener("pointerdown", closeOnOutsideClick);
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
-      document.removeEventListener("mousedown", closeOnOutsideClick);
-      document.removeEventListener("focusin", closeOnFocusOutside);
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
     };
   }, [openMenuProjectId]);
 
@@ -427,14 +498,23 @@ function ProjectSidebar({
   }
 
   return (
-    <aside className="sidebar" aria-label="Проекты">
+    <aside
+      ref={sidebarRef}
+      className={`sidebar${sidebarPinned ? " sidebar-pinned" : ""}${collapsedAfterAction ? " sidebar-action-collapsed" : ""}`}
+      aria-label="Проекты"
+      tabIndex={0}
+      onMouseEnter={() => setCollapsedAfterAction(false)}
+      onMouseLeave={() => setCollapsedAfterAction(false)}
+      onFocusCapture={() => setCollapsedAfterAction(false)}
+    >
+      <span className="sidebar-reveal" aria-hidden="true">›</span>
       <div>
-        <p className="eyebrow">СверкаДок</p>
-        <h1>Проверка ПД и РД</h1>
+        <h1 className="brand-title">СверкаДок</h1>
       </div>
       <form className="new-project" onSubmit={submit}>
         <label htmlFor="project-name">Новый проект</label>
         <input
+          ref={createInputRef}
           id="project-name"
           value={name}
           maxLength={120}
@@ -447,81 +527,57 @@ function ProjectSidebar({
         </button>
         {createProject.isError && <ErrorMessage error={createProject.error} />}
       </form>
-      <nav className="project-list" aria-label="Список проектов">
-        <label className="project-filter">
-          Проекты
-          <select value={projectFilter} onChange={(event) => setProjectFilter(event.target.value as "active" | "archived")}>
-            <option value="active">Активные</option>
-            <option value="archived">Архив</option>
-          </select>
-        </label>
+      <div className="project-browser">
+        <div className="project-filter">
+          <span className="project-filter-label">Проекты</span>
+          <Select
+            value={projectFilter}
+            onOpenChange={setFilterOpen}
+            onValueChange={(value) => {
+              if (value === "active" || value === "archived") {
+                closeProjectActions();
+                setProjectFilter(value);
+              }
+            }}
+          >
+            <SelectTrigger aria-label="Показать проекты" className="project-filter-trigger w-full min-w-0">
+              <SelectValue placeholder="Выберите проекты">{(value) => value === "active" ? "Активные проекты" : value === "archived" ? "Архивные проекты" : "Выберите проекты"}</SelectValue>
+            </SelectTrigger>
+            <SelectContent className="project-filter-options">
+              <SelectItem value="active">Активные проекты</SelectItem>
+              <SelectItem value="archived">Архивные проекты</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <nav className="project-list" aria-label="Список проектов">
         {projects.isLoading && <p className="subtle">Загрузка проектов…</p>}
         {projects.isError && <ErrorMessage error={projects.error} />}
         {visibleProjects.length === 0 && (
           <EmptyState>{projectFilter === "archived" ? "Архив пуст." : "Активных проектов пока нет."}</EmptyState>
         )}
         {visibleProjects.map((project) => (
-          <div className="project-row" key={project.id}>
-            <div className="project-menu-anchor" ref={openMenuProjectId === project.id ? projectMenuRef : undefined}>
-              <button
-                type="button"
-                className="project-menu-trigger"
-                ref={openMenuProjectId === project.id ? projectMenuTriggerRef : undefined}
-                aria-label={`Действия проекта «${project.name}»`}
-                aria-haspopup="menu"
-                aria-expanded={openMenuProjectId === project.id}
-                onClick={() => setOpenMenuProjectId((current) => current === project.id ? null : project.id)}
-              >
-                <span aria-hidden="true">•••</span>
-              </button>
-              {openMenuProjectId === project.id && (
-                <div
-                  className="project-menu"
-                  role="menu"
-                  aria-label={`Действия проекта «${project.name}»`}
-                  onKeyDown={(event) => {
-                    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-                    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-                    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
-                      event.preventDefault();
-                      const nextIndex = event.key === "Home"
-                        ? 0
-                        : event.key === "End"
-                        ? items.length - 1
-                        : (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-                      items[nextIndex]?.focus();
-                    }
-                  }}
-                >
-                  <button type="button" role="menuitem" onClick={() => {
-                    setOpenMenuProjectId(null);
-                    beginRename(project);
-                  }}>
-                    Переименовать проект
-                  </button>
-                  <button type="button" role="menuitem" onClick={() => {
-                    if (project.archived_at) restoreProject.mutate(project.id);
-                    else archiveProject.mutate(project.id);
-                    setOpenMenuProjectId(null);
-                  }}>
-                    {project.archived_at ? "Восстановить проект" : "Архивировать проект"}
-                  </button>
-                  <button type="button" role="menuitem" className="menu-danger" onClick={() => {
-                    setOpenMenuProjectId(null);
-                    setRenameProjectId(null);
-                    setRenameName("");
-                    setDeleteProjectId(project.id);
-                  }}>
-                    Удалить проект
-                  </button>
-                </div>
-              )}
-            </div>
+          <div className="project-row" key={project.id} ref={openMenuProjectId === project.id ? projectMenuRef : undefined}>
             <button
-              className={
-                selected?.id === project.id ? "project active" : "project"
-              }
-              onClick={() => onSelect(project)}
+              type="button"
+              className="project-menu-trigger"
+              ref={openMenuProjectId === project.id ? projectMenuTriggerRef : undefined}
+              aria-label={`Действия проекта «${project.name}»`}
+              aria-haspopup="menu"
+              aria-expanded={openMenuProjectId === project.id}
+              onClick={() => {
+                closeProjectActions();
+                setOpenMenuProjectId(openMenuProjectId === project.id ? null : project.id);
+              }}
+            >
+              <span aria-hidden="true">•••</span>
+            </button>
+            <button
+              type="button"
+              className={selected?.id === project.id ? "project active" : "project"}
+              onClick={() => {
+                onSelect(project);
+                collapseAfterProjectSelection();
+              }}
             >
               <span>{project.name}</span>
               <small>
@@ -530,6 +586,48 @@ function ProjectSidebar({
                 )}
               </small>
             </button>
+            {openMenuProjectId === project.id && (
+              <div
+                className="project-menu"
+                role="menu"
+                aria-label={`Действия проекта «${project.name}»`}
+                onKeyDown={(event) => {
+                  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+                  const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+                    event.preventDefault();
+                    const nextIndex = event.key === "Home"
+                      ? 0
+                      : event.key === "End"
+                      ? items.length - 1
+                      : (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+                    items[nextIndex]?.focus();
+                  }
+                }}
+              >
+                <button type="button" role="menuitem" onClick={() => {
+                  setOpenMenuProjectId(null);
+                  beginRename(project);
+                }}>
+                  Переименовать проект
+                </button>
+                <button type="button" role="menuitem" onClick={() => {
+                  if (project.archived_at) restoreProject.mutate(project.id);
+                  else archiveProject.mutate(project.id);
+                  setOpenMenuProjectId(null);
+                }}>
+                  {project.archived_at ? "Восстановить проект" : "Архивировать проект"}
+                </button>
+                <button type="button" role="menuitem" className="menu-danger" onClick={() => {
+                  setOpenMenuProjectId(null);
+                  setRenameProjectId(null);
+                  setRenameName("");
+                  setDeleteProjectId(project.id);
+                }}>
+                  Удалить проект
+                </button>
+              </div>
+            )}
             {renameProjectId === project.id && (
               <form className="project-action-panel" onSubmit={submitRename}>
                 <label htmlFor={`rename-project-${project.id}`}>Новое название проекта</label>
@@ -571,7 +669,8 @@ function ProjectSidebar({
             )}
           </div>
         ))}
-      </nav>
+        </nav>
+      </div>
       {archiveProject.isError && <ErrorMessage error={archiveProject.error} />}
       {renameProject.isError && <ErrorMessage error={renameProject.error} />}
       {restoreProject.isError && <ErrorMessage error={restoreProject.error} />}
@@ -582,20 +681,31 @@ function ProjectSidebar({
 
 function UploadPanel({ projectId, onProcessedSet }: { projectId: string; onProcessedSet: (documentSetId: string) => void }) {
   const client = useQueryClient();
-  const [type, setType] = useState<DocumentSetType>("PD");
-  const [files, setFiles] = useState<File[]>([]);
-  const [fileInputKey, setFileInputKey] = useState(0);
-  const [fileError, setFileError] = useState("");
-  const [isDragging, setIsDragging] = useState(false);
-  const [jobId, setJobId] = useState<string | null>(null);
-  const upload = useMutation({
-    mutationFn: () => api.uploadDocumentSet(projectId, type, files),
-    onSuccess: (job) => setJobId(job.id),
+  const [pdFiles, setPdFiles] = useState<File[]>([]);
+  const [rdFiles, setRdFiles] = useState<File[]>([]);
+  const [fileErrors, setFileErrors] = useState<Record<DocumentSetType, string>>({ PD: "", RD: "" });
+  const [draggingType, setDraggingType] = useState<DocumentSetType | null>(null);
+  const [jobs, setJobs] = useState<Array<{ type: DocumentSetType; id: string }>>([]);
+  const setFilesByType = (type: DocumentSetType, update: (current: File[]) => File[]) => {
+    (type === "PD" ? setPdFiles : setRdFiles)(update);
+  };
+  const pdUpload = useMutation({
+    mutationFn: (files: File[]) => api.uploadDocumentSet(projectId, "PD", files),
+    onSuccess: (job, submittedFiles) => {
+      setFilesByType("PD", (current) => current.filter((file) => !submittedFiles.includes(file)));
+      setJobs((current) => [...current, { type: "PD", id: job.id }]);
+    },
   });
+  const rdUpload = useMutation({
+    mutationFn: (files: File[]) => api.uploadDocumentSet(projectId, "RD", files),
+    onSuccess: (job, submittedFiles) => {
+      setFilesByType("RD", (current) => current.filter((file) => !submittedFiles.includes(file)));
+      setJobs((current) => [...current, { type: "RD", id: job.id }]);
+    },
+  });
+  const uploading = pdUpload.isPending || rdUpload.isPending;
   const finish = useCallback((job: Job) => {
     if (job.status === "succeeded") {
-      setFiles([]);
-      setFileInputKey((value) => value + 1);
       const documentSetId = job.result?.document_set_id;
       if (typeof documentSetId === "string") onProcessedSet(documentSetId);
     }
@@ -604,10 +714,10 @@ function UploadPanel({ projectId, onProcessedSet }: { projectId: string; onProce
     void client.invalidateQueries({ queryKey: ["allSheets", projectId] });
     void client.invalidateQueries({ queryKey: ["positions", projectId] });
   }, [client, onProcessedSet, projectId]);
-  const addFiles = (incoming: File[]) => {
+  const addFiles = (type: DocumentSetType, incoming: File[]) => {
     const pdfFiles = incoming.filter((file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"));
-    setFileError(pdfFiles.length === incoming.length ? "" : "Можно добавить только PDF-файлы.");
-    setFiles((current) => {
+    setFileErrors((current) => ({ ...current, [type]: pdfFiles.length === incoming.length ? "" : "Можно добавить только PDF-файлы." }));
+    setFilesByType(type, (current) => {
       const merged = [...current];
       for (const file of pdfFiles) {
         if (!merged.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified)) merged.push(file);
@@ -615,181 +725,311 @@ function UploadPanel({ projectId, onProcessedSet }: { projectId: string; onProce
       return merged;
     });
   };
+  const renderFileGroup = (type: DocumentSetType, title: string, description: string, files: File[]) => (
+    <Card className="upload-document-group" key={type}>
+      <CardHeader className="upload-document-heading grid-cols-[1fr_auto] px-0 pt-0">
+        <div><CardTitle className="upload-document-title text-[0.9rem] leading-snug font-semibold text-foreground">{title}</CardTitle><CardDescription className="upload-document-description">{description}</CardDescription></div>
+        <Badge variant="secondary" className="upload-file-count">{fileCountLabel(files.length)}</Badge>
+      </CardHeader>
+      <CardContent className="upload-group-content grid gap-2.5 px-0 pb-0">
+      <div
+        className={`file-dropzone${draggingType === type ? " file-dropzone-active" : ""}`}
+        aria-label={`Добавить PDF-файлы: ${title}`}
+        onDragOver={(event) => { event.preventDefault(); setDraggingType(type); }}
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDraggingType(null); }}
+        onDrop={(event) => { event.preventDefault(); setDraggingType(null); addFiles(type, Array.from(event.dataTransfer.files)); }}
+      >
+        <strong>Перетащите PDF сюда</strong>
+        <span>или добавьте файлы с компьютера</span>
+        <input
+          id={type === "PD" ? "pd-files" : "rd-files"}
+          type="file"
+          accept="application/pdf,.pdf"
+          multiple
+          className="sr-only"
+          onChange={(event) => { addFiles(type, Array.from(event.target.files ?? [])); event.currentTarget.value = ""; }}
+        />
+        <label className="browse-files" htmlFor={type === "PD" ? "pd-files" : "rd-files"}>Выбрать PDF</label>
+      </div>
+      {fileErrors[type] && <p className="notice notice-error" role="alert">{fileErrors[type]}</p>}
+      {files.length > 0 && (
+        <div className="selected-files">
+          <div className="selected-files-heading"><strong>Добавленные файлы</strong><button type="button" className="text-button" aria-label={`Очистить список файлов ${type}`} onClick={() => { setFilesByType(type, () => []); setFileErrors((current) => ({ ...current, [type]: "" })); }}>Очистить</button></div>
+          <ul>{files.map((file, index) => (
+            <li key={`${file.name}-${file.size}-${file.lastModified}`}><span title={file.name}>{file.name}<small>{(file.size / 1024 / 1024).toFixed(1)} МБ</small></span><button type="button" className="remove-file" aria-label={`Удалить файл ${file.name}`} onClick={() => setFilesByType(type, (current) => current.filter((_, fileIndex) => fileIndex !== index))}>×</button></li>
+          ))}</ul>
+        </div>
+      )}
+      {type === "PD" && pdUpload.isError && <ErrorMessage error={pdUpload.error} />}
+      {type === "RD" && rdUpload.isError && <ErrorMessage error={rdUpload.error} />}
+      </CardContent>
+    </Card>
+  );
 
   return (
     <section className="panel upload-panel" aria-labelledby="upload-title">
       <div>
         <p className="eyebrow">Шаг 1</p>
-        <h2 id="upload-title">Загрузите комплект</h2>
+        <h2 id="upload-title">Добавьте документы для сверки</h2>
       </div>
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (files.length) {
-            setJobId(null);
-            upload.mutate();
+          if (!uploading) {
+            if (pdFiles.length) pdUpload.mutate([...pdFiles]);
+            if (rdFiles.length) rdUpload.mutate([...rdFiles]);
           }
         }}
       >
-        <fieldset>
-          <legend>Тип документации</legend>
-          <label>
-            <input
-              type="radio"
-              name="doc-type"
-              checked={type === "PD"}
-              onChange={() => setType("PD")}
-            />{" "}
-            ПД / КР
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="doc-type"
-              checked={type === "RD"}
-              onChange={() => setType("RD")}
-            />{" "}
-            РД / КЖ
-          </label>
-        </fieldset>
-        <p className="upload-context">Сейчас добавляется комплект <strong>{type === "PD" ? "ПД / КР" : "РД / КЖ"}</strong>. Сначала выберите нужный тип, затем добавьте все PDF этого комплекта.</p>
-        <div
-          className={`file-dropzone${isDragging ? " file-dropzone-active" : ""}`}
-          aria-label="Добавить PDF-файлы в комплект"
-          onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }}
-          onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setIsDragging(false); }}
-          onDrop={(event) => { event.preventDefault(); setIsDragging(false); addFiles(Array.from(event.dataTransfer.files)); }}
-        >
-          <strong>Добавьте PDF-файлы</strong>
-          <span>Перетащите сюда или выберите на компьютере</span>
-          <input
-            key={fileInputKey}
-            id="pdf-files"
-            type="file"
-            accept="application/pdf,.pdf"
-            multiple
-            className="sr-only"
-            onChange={(event) => { addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ""; }}
-          />
-          <label className="browse-files" htmlFor="pdf-files">Выбрать PDF-файлы</label>
+        <p className="upload-context">Добавьте файлы ПД и РД в свои области. Можно загрузить оба комплекта одним нажатием или начать с одного.</p>
+        <div className="upload-document-grid">
+          {renderFileGroup("PD", "Проектная документация", "ПД / КР", pdFiles)}
+          {renderFileGroup("RD", "Рабочая документация", "РД / КЖ", rdFiles)}
         </div>
-        {fileError && <p className="notice notice-error" role="alert">{fileError}</p>}
-        {files.length > 0 && (
-          <div className="selected-files">
-            <div className="selected-files-heading"><strong>Файлы комплекта ({files.length})</strong><button type="button" className="text-button" aria-label="Очистить список файлов" onClick={() => { setFiles([]); setFileError(""); }}>Очистить всё</button></div>
-            <ul>{files.map((file, index) => (
-              <li key={`${file.name}-${file.size}-${file.lastModified}`}><span title={file.name}>{file.name}<small>{(file.size / 1024 / 1024).toFixed(1)} МБ</small></span><button type="button" className="remove-file" aria-label={`Удалить файл ${file.name}`} onClick={() => setFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))}>×</button></li>
-            ))}</ul>
-          </div>
-        )}
-        <button type="submit" disabled={files.length === 0 || upload.isPending}>
-          {upload.isPending ? "Загружаем…" : files.length ? `Загрузить ${files.length} ${files.length === 1 ? "файл" : "файла"} и обработать` : "Выберите PDF для загрузки"}
-        </button>
-        {upload.isError && <ErrorMessage error={upload.error} />}
+        <Button type="submit" disabled={(!pdFiles.length && !rdFiles.length) || uploading}>
+            {uploading ? "Отправляем файлы…" : `Загрузить и обработать${pdFiles.length + rdFiles.length ? ` · ${fileCountLabel(pdFiles.length + rdFiles.length)}` : ""}`}
+        </Button>
       </form>
-      {jobId && <JobProgress jobId={jobId} onComplete={finish} />}
+      {jobs.map((job) => <div key={job.id} className="upload-job-group"><strong>{job.type === "PD" ? "Проектная документация" : "Рабочая документация"}</strong><JobProgress jobId={job.id} onComplete={finish} /></div>)}
     </section>
   );
 }
 
-function SheetRegistry({
-  projectId,
-  onPickSheet,
-}: {
+function SheetRegistryEditor({ projectId, sheet, onPickSheet }: {
   projectId: string;
+  sheet: Sheet;
   onPickSheet: (sheet: Sheet) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [section, setSection] = useState("");
-  const params = useMemo(() => {
-    const value = new URLSearchParams();
-    if (query) value.set("query", query);
-    if (section) value.set("section", section);
-    return value;
-  }, [query, section]);
-  const sheets = useQuery({
-    queryKey: ["sheets", projectId, params.toString()],
-    queryFn: () => api.listSheets(projectId, params),
+  const client = useQueryClient();
+  const [values, setValues] = useState({ code: sheet.code ?? "", section: sheet.section ?? "", mark: sheet.mark ?? "" });
+  const normalized = {
+    code: values.code.trim() || null,
+    section: values.section.trim() || null,
+    mark: values.mark.trim() || null,
+  };
+  const changed = normalized.code !== sheet.code || normalized.section !== sheet.section || normalized.mark !== sheet.mark;
+  const update = useMutation({
+    mutationFn: () => api.updateSheet(sheet.id, normalized),
+    onSuccess: (updated) => {
+      setValues({ code: updated.code ?? "", section: updated.section ?? "", mark: updated.mark ?? "" });
+      client.setQueryData<Sheet[]>(["sheets", projectId, sheet.document_set_id], (current) =>
+        current?.map((item) => item.id === updated.id ? updated : item)
+      );
+      client.setQueryData<Sheet[]>(["allSheets", projectId], (current) =>
+        current?.map((item) => item.id === updated.id ? updated : item)
+      );
+      onPickSheet(updated);
+      void Promise.all([
+        client.invalidateQueries({ queryKey: ["sheets", projectId] }),
+        client.invalidateQueries({ queryKey: ["allSheets", projectId] }),
+      ]);
+    },
   });
+  const edit = (key: keyof typeof values, value: string) => setValues((current) => ({ ...current, [key]: value }));
+  return (
+    <details id="registry-editor" tabIndex={-1} className="registry-editor">
+      <summary>Исправить обозначения страницы {sheet.page_number}</summary>
+      <form className="registry-editor-form" onSubmit={(event) => { event.preventDefault(); if (changed && !update.isPending) update.mutate(); }} aria-label="Исправить обозначения выбранного листа">
+        <div className="registry-editor-heading">
+          <strong>{sheet.file_name} · страница {sheet.page_number}</strong>
+          <span>Обозначения можно исправить или оставить пустыми. Имя файла и номер страницы не меняются.</span>
+        </div>
+        <div className="registry-editor-fields">
+          <div className="registry-editor-field">
+            <label htmlFor={`registry-code-${sheet.id}`}>Шифр</label>
+            <div className="registry-edit-input"><input id={`registry-code-${sheet.id}`} value={values.code} maxLength={120} placeholder="не определён" onChange={(event) => edit("code", event.target.value)} /><button type="button" className="text-button" aria-label="Очистить шифр" disabled={!values.code} onClick={() => edit("code", "")}>Очистить</button></div>
+          </div>
+          <div className="registry-editor-field">
+            <label htmlFor={`registry-section-${sheet.id}`}>Раздел</label>
+            <div className="registry-edit-input"><input id={`registry-section-${sheet.id}`} value={values.section} maxLength={80} placeholder="не определён" onChange={(event) => edit("section", event.target.value)} /><button type="button" className="text-button" aria-label="Очистить раздел" disabled={!values.section} onClick={() => edit("section", "")}>Очистить</button></div>
+          </div>
+          <div className="registry-editor-field">
+            <label htmlFor={`registry-mark-${sheet.id}`}>Марка</label>
+            <div className="registry-edit-input"><input id={`registry-mark-${sheet.id}`} value={values.mark} maxLength={80} placeholder="не определена" onChange={(event) => edit("mark", event.target.value)} /><button type="button" className="text-button" aria-label="Очистить марку" disabled={!values.mark} onClick={() => edit("mark", "")}>Очистить</button></div>
+          </div>
+        </div>
+        <button type="submit" disabled={!changed || update.isPending}>{update.isPending ? "Сохраняем…" : "Сохранить обозначения"}</button>
+        {update.isError && <ErrorMessage error={update.error} />}
+        {update.isSuccess && !changed && <small className="position-update-success" role="status">Обозначения сохранены.</small>}
+      </form>
+    </details>
+  );
+}
+
+function SheetRegistry({ projectId, preferredSetId, onPickSheet, onClearSheet }: { projectId: string; preferredSetId: string; onPickSheet: (sheet: Sheet) => void; onClearSheet: () => void }) {
+  const [selection, setSelection] = useState<{ type: DocumentSetType | ""; fileKey: string }>({ type: "", fileKey: "" });
+  const [selectedSheetId, setSelectedSheetId] = useState("");
+  const appliedPreferredSetId = useRef("");
+  const documentSets = useQuery({
+    queryKey: ["documentSets", projectId],
+    queryFn: () => api.listDocumentSets(projectId),
+  });
+  const orderedSets = useMemo(() => [...(documentSets.data ?? [])].sort((a, b) =>
+    new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()
+  ), [documentSets.data]);
+  const preferredSet = orderedSets.find((item) => item.id === preferredSetId);
+  const pendingPreferredSet = Boolean(preferredSet && appliedPreferredSetId.current !== preferredSetId);
+  const selectedType = pendingPreferredSet
+    ? preferredSet!.type
+    : selection.type || orderedSets[0]?.type || "";
+  const fileOptions = useMemo(() => orderedSets
+    .filter((item) => item.type === selectedType)
+    .flatMap((item) => item.file_names.map((fileName) => ({
+      key: `${item.id}::${fileName}`,
+      set: item,
+      fileName,
+    }))), [orderedSets, selectedType]);
+  const preferredFileKey = preferredSet?.file_names[0]
+    ? `${preferredSet.id}::${preferredSet.file_names[0]}`
+    : "";
+  const selectedFileKey = pendingPreferredSet && preferredSet?.type === selectedType
+    ? preferredFileKey
+    : fileOptions.some((item) => item.key === selection.fileKey)
+      ? selection.fileKey
+      : fileOptions[0]?.key ?? "";
+  const selectedFileOption = fileOptions.find((item) => item.key === selectedFileKey);
+  useEffect(() => {
+    if (!preferredSet || !pendingPreferredSet) return;
+    setSelection({
+      type: preferredSet.type,
+      fileKey: preferredFileKey,
+    });
+    setSelectedSheetId("");
+    onClearSheet();
+    appliedPreferredSetId.current = preferredSetId;
+  }, [onClearSheet, pendingPreferredSet, preferredFileKey, preferredSet, preferredSetId]);
+  const selectedSet = selectedFileOption?.set;
+  const selectedFile = selectedFileOption?.fileName ?? "";
+  const sheets = useQuery({
+    queryKey: ["sheets", projectId, selectedSet?.id],
+    queryFn: () => api.listSheets(projectId, new URLSearchParams({ document_set_id: selectedSet!.id })),
+    enabled: Boolean(selectedSet),
+  });
+  const visibleSheets = (sheets.data ?? []).filter((item) => item.file_name === selectedFile)
+    .sort((a, b) => a.page_number - b.page_number);
+  useEffect(() => {
+    if (selectedSheetId && !visibleSheets.some((item) => item.id === selectedSheetId)) setSelectedSheetId("");
+  }, [selectedSheetId, visibleSheets]);
+  const selectedSheet = visibleSheets.find((item) => item.id === selectedSheetId);
+  const pickSheet = (sheet: Sheet, focusViewer = true) => {
+    setSelectedSheetId(sheet.id);
+    onPickSheet(sheet);
+    if (focusViewer) document.getElementById("pdf-viewer")?.focus();
+  };
   return (
     <section className="panel registry" aria-labelledby="registry-title">
       <div className="section-heading">
         <div>
           <p className="eyebrow">Реестр</p>
-          <h2 id="registry-title">Реестр листов</h2>
-          <p className="subtle">Шифр, раздел и марка берутся из штампа листа. Если поле не распознано однозначно, оно остаётся пустым.</p>
+          <h2 id="registry-title">Листы загруженных PDF</h2>
+          <p className="subtle">Сначала выберите тип документации, затем нужный PDF. Номер ниже — физическая страница PDF. Обозначения можно исправить вручную.</p>
         </div>
       </div>
-      <div className="filters">
-        <label>
-          Поиск
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Шифр, марка, имя файла"
-          />
-        </label>
-        <label>
-          Раздел
-          <input
-            value={section}
-            onChange={(event) => setSection(event.target.value)}
-            placeholder="КЖ"
-          />
-        </label>
-      </div>
-      {sheets.isLoading && <p className="subtle">Загрузка реестра…</p>}
-      {sheets.isError && <ErrorMessage error={sheets.error} />}
-      {sheets.data?.length === 0 && (
-        <EmptyState>После обработки PDF здесь появятся листы.</EmptyState>
+      {documentSets.isError && <ErrorMessage error={documentSets.error} />}
+      {documentSets.isLoading && <p className="subtle">Загружаем комплекты…</p>}
+      {documentSets.data?.length === 0 && <EmptyState>Загрузите комплект PDF, чтобы увидеть его страницы.</EmptyState>}
+      {documentSets.data && documentSets.data.length > 0 && (
+        <div className="registry-pickers">
+          <label>Документация
+            <Select value={selectedType} onValueChange={(value) => { if (value !== "PD" && value !== "RD") return; setSelection({ type: value, fileKey: "" }); setSelectedSheetId(""); onClearSheet(); }}>
+              <SelectTrigger aria-label="Тип документации" className="w-full min-w-0 text-white"><SelectValue className="text-white" placeholder="Выберите тип">{(value) => value === "PD" ? "Проектная документация" : value === "RD" ? "Рабочая документация" : "Выберите тип"}</SelectValue></SelectTrigger>
+              <SelectContent className="registry-select-options bg-[#202020] text-[#f2f2f2] ring-[#383838]">
+                <SelectItem value="PD">Проектная документация</SelectItem>
+                <SelectItem value="RD">Рабочая документация</SelectItem>
+              </SelectContent>
+            </Select>
+          </label>
+          <label>Файл документации
+            <Select value={selectedFileKey} onValueChange={(value) => { if (!value) return; setSelection((current) => ({ ...current, fileKey: value })); setSelectedSheetId(""); onClearSheet(); }} disabled={fileOptions.length === 0}>
+              <SelectTrigger aria-label="Файл документации" title={selectedFileOption?.fileName ?? "Выберите PDF"} className="registry-file-trigger w-full min-w-0 text-white"><SelectValue className="min-w-0 truncate text-white" placeholder="Выберите PDF">{(value) => fileOptions.find((option) => option.key === value)?.fileName ?? "Выберите PDF"}</SelectValue></SelectTrigger>
+              <SelectContent className="registry-select-options bg-[#202020] text-[#f2f2f2] ring-[#383838]">
+                {fileOptions.map((option) => {
+                  const shortName = option.fileName.length > 52 ? `${option.fileName.slice(0, 27)}…${option.fileName.slice(-22)}` : option.fileName;
+                  return <SelectItem key={option.key} value={option.key} title={option.fileName} className="max-w-[min(24rem,calc(100vw-2rem))]"><span className="min-w-0 truncate">{shortName}</span></SelectItem>;
+                })}
+              </SelectContent>
+            </Select>
+          </label>
+        </div>
       )}
-      {sheets.data && sheets.data.length > 0 && (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Лист</th>
-                <th>Шифр</th>
-                <th>Раздел</th>
-                <th>Марка</th>
-                <th>Файл</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sheets.data.map((sheet) => (
-                <tr key={sheet.id}>
-                  <td>
-                    <button
-                      className="table-button"
-                      onClick={() => onPickSheet(sheet)}
-                    >
-                      № {sheet.page_number}
-                    </button>
-                  </td>
-                  <td>{sheet.code ?? "—"}</td>
-                  <td>{sheet.section ?? "—"}</td>
-                  <td>{sheet.mark ?? "—"}</td>
-                  <td>{sheet.file_name}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      {!documentSets.isLoading && documentSets.data && documentSets.data.length > 0 && !fileOptions.length && <EmptyState>Для выбранного типа документации PDF пока нет.</EmptyState>}
+      {selectedSet && sheets.isLoading && <p className="subtle">Загружаем страницы комплекта…</p>}
+      {sheets.isError && <ErrorMessage error={sheets.error} />}
+      {selectedSet && sheets.data && selectedFile && (
+        <div className="registry-body">
+          <p className="registry-count">{selectedFile}: {visibleSheets.length} стр.</p>
+          {visibleSheets.length > 0 ? (
+            <ul className="registry-sheet-list">{visibleSheets.map((sheet) => (
+              <li key={sheet.id}>
+                <button type="button" className={`registry-sheet${selectedSheetId === sheet.id ? " is-selected" : ""}`} aria-pressed={selectedSheetId === sheet.id} onClick={() => pickSheet(sheet)}>
+                  <strong>Страница {sheet.page_number}</strong>
+                  <small>Обозначения · шифр: {sheet.code || "не определён"} · раздел: {sheet.section || "не определён"} · марка: {sheet.mark || "не определена"}</small>
+                </button>
+              </li>
+            ))}</ul>
+          ) : <EmptyState>В этом файле листы не найдены.</EmptyState>}
+          {selectedSheet && <SheetRegistryEditor key={selectedSheet.id} projectId={projectId} sheet={selectedSheet} onPickSheet={(updated) => pickSheet(updated, false)} />}
         </div>
       )}
     </section>
   );
 }
 
+function DiscrepancySource({
+  side,
+  position,
+  sheet,
+  selected,
+  candidate,
+  onOpen,
+}: {
+  side: SourceSide;
+  position: Discrepancy["left_position"];
+  sheet: Sheet | undefined;
+  selected: boolean;
+  candidate: boolean;
+  onOpen: (button: HTMLButtonElement) => void;
+}) {
+  const label = sourceSideLabel[side];
+  if (!position) {
+    return (
+      <div className="comparison-side empty">
+        <span className="side-label">{label}</span>
+        <span className="side-value">Нет позиции</span>
+        <small>Позиция не найдена в извлечённых данных.</small>
+      </div>
+    );
+  }
+  const page = sheet?.page_number ?? position.bbox?.page;
+  return (
+    <button
+      type="button"
+      className="comparison-side comparison-source"
+      aria-controls="pdf-viewer"
+      aria-pressed={selected}
+      onClick={(event) => onOpen(event.currentTarget)}
+    >
+      <span className="side-label">Открыть лист {label}</span>
+      <span className="side-value">{candidate ? "Кандидат: " : ""}{positionSummaryLabel(position)}</span>
+      {(sheet || page) && <small>{sheet?.file_name}{sheet && page ? ", " : ""}{page ? `страница ${page}` : ""}</small>}
+    </button>
+  );
+}
+
 function DiscrepancyPanel({
   projectId,
+  sheets,
+  selection,
   onSelect,
-  onOpenCandidate,
+  onPairChange,
   selectedRunId,
   onRunChange,
 }: {
   projectId: string;
-  onSelect: (item: Discrepancy) => void;
-  onOpenCandidate: (position: Position, side: "left" | "right") => void;
+  sheets: ReadonlyMap<string, Sheet>;
+  selection: DiscrepancySelection | null;
+  onSelect: (item: Discrepancy, side: SourceSide, button: HTMLButtonElement) => void;
+  onPairChange: (id: string) => void;
   selectedRunId: string;
   onRunChange: (runId: string) => void;
 }) {
@@ -799,15 +1039,14 @@ function DiscrepancyPanel({
   const [order, setOrder] = useState<"criticality" | "type">("criticality");
   const [comments, setComments] = useState<Record<string, string>>({});
   const [openCandidatesId, setOpenCandidatesId] = useState<string | null>(null);
+  const [previewPair, setPreviewPair] = useState<(PreviewPair & { id: string }) | null>(null);
+  const changePreviewPair = useCallback((id: string, pair: PreviewPair) => {
+    setPreviewPair({ id, ...pair });
+  }, []);
   const runs = useQuery({
     queryKey: ["comparisonRuns", projectId],
     queryFn: () => api.listComparisonRuns(projectId),
   });
-  const documentSets = useQuery({
-    queryKey: ["documentSets", projectId],
-    queryFn: () => api.listDocumentSets(projectId),
-  });
-  const documentSetById = new Map((documentSets.data ?? []).map((set) => [set.id, set]));
   const formatDate = (value: string) => new Intl.DateTimeFormat("ru-RU", {
     dateStyle: "short",
     timeStyle: "short",
@@ -827,32 +1066,12 @@ function DiscrepancyPanel({
     return `Запуск ${index + 1} · ${date} · ${count} ${word}`;
   };
   const selectedRun = runs.data?.find((run) => run.id === selectedRunId);
-  const runDetails = (run: ComparisonRun) => {
-    const pd = documentSetById.get(run.left_document_set_id);
-    const rd = documentSetById.get(run.right_document_set_id);
-    const fileCount = (count: number) => {
-      const remainder100 = count % 100;
-      const remainder10 = count % 10;
-      const word = remainder100 >= 11 && remainder100 <= 14
-        ? "файлов"
-        : remainder10 === 1
-        ? "файл"
-        : remainder10 >= 2 && remainder10 <= 4
-        ? "файла"
-        : "файлов";
-      return `${count} ${word}`;
-    };
-    const setLabel = (type: "ПД / КР" | "РД / КЖ", set: typeof pd) => set
-      ? `${type}: ${fileCount(set.file_count)}, добавлен ${formatDate(set.created_at ?? run.created_at)}`
-      : `${type}: комплект недоступен`;
-    return `${setLabel("ПД / КР", pd)} → ${setLabel("РД / КЖ", rd)}`;
-  };
   useEffect(() => {
     if (!selectedRunId && runs.data?.length) onRunChange(runs.data[0].id);
     if (selectedRunId && runs.data && !runs.data.some((run) => run.id === selectedRunId)) {
       onRunChange(runs.data[0]?.id ?? "");
     }
-  }, [runs.data, selectedRunId]);
+  }, [runs.data, selectedRunId, onRunChange]);
   const params = useMemo(() => {
     const value = new URLSearchParams();
     if (type) value.set("type", type);
@@ -898,9 +1117,9 @@ function DiscrepancyPanel({
       <div className="section-heading">
         <div>
           <p className="eyebrow">Шаг 4</p>
-          <h2 id="discrepancy-title">Расхождения</h2>
+          <h2 id="discrepancy-title" tabIndex={-1}>Расхождения</h2>
           <p className="comparison-help">
-            Выберите строку, чтобы открыть лист и принять решение. Здесь показаны результаты выбранного запуска.
+            Нажмите на позицию ПД или РД, чтобы открыть её исходный лист.
           </p>
         </div>
         <span className="count">{items.length}</span>
@@ -915,8 +1134,6 @@ function DiscrepancyPanel({
               </option>
             ))}
           </select>
-          <small className="history-help">Список переключает просмотр уже выполненных сверок. Чтобы запустить новую, выберите комплекты и нажмите «Сверить комплекты» в шаге 3.</small>
-          {selectedRun && <small className="selected-run-details">Сравнивались комплекты: {runDetails(selectedRun)}</small>}
         </label>
         <label>
           Тип
@@ -963,21 +1180,22 @@ function DiscrepancyPanel({
       )}
       {discrepancies.isLoading && <p className="subtle">Ищем расхождения…</p>}
       {discrepancies.isError && <ErrorMessage error={discrepancies.error} />}
-      {items.length === 0 && !discrepancies.isLoading && (
+      {selectedRun && items.length === 0 && !discrepancies.isPending && !discrepancies.isError && (
         <EmptyState>
-          После запуска сверки здесь появятся расхождения.
+          {type || status ? "По выбранным фильтрам ничего не найдено." : "В этом запуске расхождения не найдены."}
         </EmptyState>
       )}
       <ul className="discrepancy-list">
-        {items.map((item) => (
+        {items.map((item) => {
+          const sources = openCandidatesId === item.id && previewPair?.id === item.id
+            ? { ...item, left_position: previewPair.left_position, right_position: previewPair.right_position }
+            : item;
+          return (
           <li
             key={item.id}
             className={item.criticality === "critical" ? "critical" : ""}
           >
-            <button
-              className="discrepancy-content"
-              onClick={() => onSelect(item)}
-            >
+            <div className="discrepancy-content">
               <span className="badge">{discrepancyLabel[item.type]}</span>
               <strong>
                 {item.field
@@ -989,23 +1207,27 @@ function DiscrepancyPanel({
               : "Повтор марки — проверьте группу"}
               </strong>
               <div className="comparison-direction">
-                <div className={`comparison-side${item.left_position ? "" : " empty"}`}>
-                    <span className="side-label">ПД</span>
-                  <span className="side-value">
-                    {positionSummaryLabel(item.left_position)}
-                  </span>
-                </div>
+                <DiscrepancySource
+                  side="left"
+                  position={sources.left_position}
+                  sheet={sheets.get(sources.left_position?.sheet_id ?? "")}
+                  candidate={item.type === "ambiguous_match" && item.status === "pending"}
+                  selected={selection?.item.id === item.id && selection.side === "left" && selection.item.left_position?.id === sources.left_position?.id}
+                  onOpen={(button) => onSelect(sources, "left", button)}
+                />
                 <span className="comparison-arrow" aria-hidden="true">→</span>
-                <div className={`comparison-side${item.right_position ? "" : " empty"}`}>
-                    <span className="side-label">РД</span>
-                  <span className="side-value">
-                    {positionSummaryLabel(item.right_position)}
-                  </span>
-                </div>
+                <DiscrepancySource
+                  side="right"
+                  position={sources.right_position}
+                  sheet={sheets.get(sources.right_position?.sheet_id ?? "")}
+                  candidate={item.type === "ambiguous_match" && item.status === "pending"}
+                  selected={selection?.item.id === item.id && selection.side === "right" && selection.item.right_position?.id === sources.right_position?.id}
+                  onOpen={(button) => onSelect(sources, "right", button)}
+                />
               </div>
               {item.field && (
                 <span className="comparison-field-value">
-                  {fieldLabel[item.field] ?? item.field}: {item.expected ?? "—"} → {item.actual ?? "—"}
+                  {fieldLabel[item.field] ?? item.field}: {comparisonValue(item.field, item.expected, item.left_position?.unit)} → {comparisonValue(item.field, item.actual, item.right_position?.unit)}
                 </span>
               )}
               {item.type === "ambiguous_match" && (
@@ -1019,28 +1241,33 @@ function DiscrepancyPanel({
                   {item.match_score !== null && ` · оценка пары ${Math.round(item.match_score * 100)}%`}
                 </span>
               )}
-            </button>
-            {(item.left_position?.source_text || item.right_position?.source_text) && (
+            </div>
+            {(sources.left_position?.source_text || sources.right_position?.source_text) && (
               <details className="comparison-source-details">
                 <summary>Исходные строки из PDF</summary>
-                {item.left_position?.source_text && <div><strong>ПД · лист {item.left_position.bbox?.page ?? "—"}</strong><code>{item.left_position.source_text}</code></div>}
-                {item.right_position?.source_text && <div><strong>РД · лист {item.right_position.bbox?.page ?? "—"}</strong><code>{item.right_position.source_text}</code></div>}
+                {sources.left_position?.source_text && <div><strong>ПД · лист {sources.left_position.bbox?.page ?? "—"}</strong><code>{sources.left_position.source_text}</code></div>}
+                {sources.right_position?.source_text && <div><strong>РД · лист {sources.right_position.bbox?.page ?? "—"}</strong><code>{sources.right_position.source_text}</code></div>}
               </details>
             )}
             {item.type === "ambiguous_match" && (item.status === "pending" || item.manual_pair_count > 0) && (
               <AmbiguousResolution
                 discrepancy={item}
-                onOpenCandidate={onOpenCandidate}
+                onPreviewPair={changePreviewPair}
                 expanded={openCandidatesId === item.id}
-                onToggle={() => setOpenCandidatesId((current) => current === item.id ? null : item.id)}
+                onToggle={() => {
+                  setPreviewPair(null);
+                  setOpenCandidatesId((current) => current === item.id ? null : item.id);
+                }}
                 onResolved={() => {
                   setOpenCandidatesId(null);
                   void client.invalidateQueries({ queryKey: ["discrepancies", projectId] });
                 }}
                 onChanged={() => {
+                  onPairChange(item.id);
                   void client.invalidateQueries({ queryKey: ["discrepancies", projectId] });
                 }}
                 onUndo={() => {
+                  onPairChange(item.id);
                   setOpenCandidatesId(item.id);
                   void client.invalidateQueries({ queryKey: ["discrepancies", projectId] });
                 }}
@@ -1119,7 +1346,8 @@ function DiscrepancyPanel({
               )}
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
       {review.isError && <ErrorMessage error={review.error} />}
     </section>
@@ -1130,7 +1358,7 @@ function AmbiguousResolution({
   discrepancy,
   expanded,
   onToggle,
-  onOpenCandidate,
+  onPreviewPair,
   onResolved,
   onChanged,
   onUndo,
@@ -1138,7 +1366,7 @@ function AmbiguousResolution({
   discrepancy: Discrepancy;
   expanded: boolean;
   onToggle: () => void;
-  onOpenCandidate: (position: Position, side: "left" | "right") => void;
+  onPreviewPair: (id: string, pair: PreviewPair) => void;
   onResolved: () => void;
   onChanged: () => void;
   onUndo: () => void;
@@ -1165,6 +1393,12 @@ function AmbiguousResolution({
         : candidates.data.right_positions[0]?.id || ""
     );
   }, [candidates.data]);
+  useEffect(() => {
+    if (!expanded || !candidates.data || !leftId || !rightId) return;
+    const left = candidates.data.left_positions.find((position) => position.id === leftId);
+    const right = candidates.data.right_positions.find((position) => position.id === rightId);
+    if (left && right) onPreviewPair(discrepancy.id, { left_position: left, right_position: right });
+  }, [candidates.data, discrepancy.id, expanded, leftId, onPreviewPair, rightId]);
   const resolve = useMutation({
     mutationFn: () => api.resolveDiscrepancy(discrepancy.id, leftId, rightId),
     onSuccess: (result) => {
@@ -1223,8 +1457,8 @@ function AmbiguousResolution({
           {candidates.isError && <ErrorMessage error={candidates.error} />}
           {candidates.data && (
             <>
-              {discrepancy.manual_pair_count > 0 && !resolve.isSuccess && (
-                <p className="comparison-hint candidate-picker-help">Сначала проверьте позиции ПД и РД. Выбор сохранится только после нажатия «Сравнить выбранную пару».</p>
+              {!resolve.isSuccess && (
+                <p className="comparison-hint candidate-picker-help">Выбранные позиции можно открыть кнопками ПД и РД выше. Чтобы сохранить пару, нажмите «Сравнить выбранную пару».</p>
               )}
               <div className="candidate-choice">
                 <label>
@@ -1237,17 +1471,6 @@ function AmbiguousResolution({
                     ))}
                   </select>
                 </label>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={!leftId}
-                  onClick={() => {
-                    const candidate = candidates.data.left_positions.find((position) => position.id === leftId);
-                    if (candidate) onOpenCandidate(candidate, "left");
-                  }}
-                >
-                  Открыть выбранную позицию ПД
-                </button>
               </div>
               <div className="candidate-choice">
                 <label>
@@ -1260,17 +1483,6 @@ function AmbiguousResolution({
                     ))}
                   </select>
                 </label>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={!rightId}
-                  onClick={() => {
-                    const candidate = candidates.data.right_positions.find((position) => position.id === rightId);
-                    if (candidate) onOpenCandidate(candidate, "right");
-                  }}
-                >
-                  Открыть выбранную позицию РД
-                </button>
               </div>
               <button
                 type="button"
@@ -1287,7 +1499,7 @@ function AmbiguousResolution({
               <strong>Пара выбрана. Различия полей:</strong>
               {resolution.map((finding) => (
                 <span key={finding.id}>
-                  {(finding.field && fieldLabel[finding.field]) || finding.field || "Поле"}: {finding.expected ?? "—"} → {finding.actual ?? "—"}
+                  {(finding.field && fieldLabel[finding.field]) || finding.field || "Поле"}: {comparisonValue(finding.field, finding.expected, finding.left_position?.unit)} → {comparisonValue(finding.field, finding.actual, finding.right_position?.unit)}
                 </span>
               ))}
             </div>
@@ -1321,225 +1533,468 @@ function AmbiguousResolution({
   );
 }
 
-function PdfPreview({
-  sheet,
-  discrepancy,
-  position,
-  positionSide,
-  sheets,
-}: {
-  sheet: Sheet | null;
-  discrepancy: Discrepancy | null;
-  position: Position | null;
-  positionSide: "ПД" | "РД" | null;
-  sheets: Sheet[];
+const defaultPdfZoom = 1.35;
+const maxPdfZoom = 3;
+const maxPdfPixels = 8_000_000;
+
+function PdfPage({ sheetId, pageNumber, zoom }: {
+  sheetId: string;
+  pageNumber: number;
+  zoom: number;
 }) {
-  const [sourceSide, setSourceSide] = useState<"left" | "right">("left");
-  const leftSource = discrepancy?.left_position ?? null;
-  const rightSource = discrepancy?.right_position ?? null;
-  const activeSource = discrepancy
-    ? sourceSide === "left" ? leftSource ?? rightSource : rightSource ?? leftSource
-    : position;
-  const viewerSheet = activeSource?.sheet_id
-    ? sheets.find((item) => item.id === activeSource.sheet_id) ?? sheet
-    : sheet;
-  const viewerSheetId = viewerSheet?.id;
-  const pageNumber = (activeSource ? activeSource.bbox : discrepancy?.bbox)?.page ?? viewerSheet?.page_number;
-  const hasBothSources = Boolean(leftSource && rightSource);
-
-  useEffect(() => {
-    setSourceSide(leftSource ? "left" : "right");
-  }, [discrepancy?.id, leftSource?.id, rightSource?.id]);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [isRendering, setIsRendering] = useState(false);
-  const [renderError, setRenderError] = useState<string | null>(null);
-  const [zoom, setZoom] = useState(1.35);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 
   useEffect(() => {
-    if (!viewerSheetId || pageNumber === undefined || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) {
+      setStatus("error");
+      return;
+    }
     let disposed = false;
-    const task = getDocument({ url: api.sheetFileUrl(viewerSheetId) });
-    setIsRendering(true);
-    setRenderError(null);
+    let renderTask: RenderTask | undefined;
+    const task = getDocument({ url: api.sheetFileUrl(sheetId) });
 
     void task.promise
       .then(async (document) => {
         const page = await document.getPage(pageNumber);
-        const viewport = page.getViewport({ scale: zoom });
-        const canvas = canvasRef.current;
-        const context = canvas?.getContext("2d");
-        if (!canvas || !context || disposed) return;
+        if (disposed) return;
+        const naturalSize = page.getViewport({ scale: 1 });
+        const previewWidth = canvas.closest(".paper")?.clientWidth || naturalSize.width;
+        const targetWidth = previewWidth * (maxPdfZoom / defaultPdfZoom) * Math.min(window.devicePixelRatio || 1, 2);
+        const pixelLimit = Math.sqrt(maxPdfPixels / (naturalSize.width * naturalSize.height));
+        const viewport = page.getViewport({ scale: Math.min(targetWidth / naturalSize.width, pixelLimit) });
         canvas.width = Math.ceil(viewport.width);
         canvas.height = Math.ceil(viewport.height);
-        await page.render({ canvas, canvasContext: context, viewport }).promise;
+        renderTask = page.render({ canvas, canvasContext: context, viewport });
+        await renderTask.promise;
+        if (!disposed) setStatus("ready");
       })
       .catch(() => {
-        if (!disposed) setRenderError("Не удалось открыть PDF. Повторите загрузку листа или проверьте, что файл доступен.");
-      })
-      .finally(() => {
-        if (!disposed) setIsRendering(false);
+        if (!disposed) setStatus("error");
       });
 
     return () => {
       disposed = true;
-      void task.destroy();
+      renderTask?.cancel();
+      void task.destroy().catch(() => {});
     };
-  }, [viewerSheetId, pageNumber, position?.id, discrepancy?.id, zoom]);
+  }, [sheetId, pageNumber]);
 
   return (
-    <section className="panel viewer" aria-labelledby="viewer-title">
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Проверка на листе</p>
-          <h2 id="viewer-title">PDF-просмотр</h2>
-          {positionSide && !discrepancy && <small className="selected-source-label">Выбранная позиция-кандидат из {positionSide}</small>}
-        </div>
-        {viewerSheet && (
-          <span className="sheet-label">
-            {viewerSheet.file_name}, лист {pageNumber}
-          </span>
-        )}
+    <div className="pdf-page">
+      {status === "loading" && <span className="pdf-status" role="status">Загрузка PDF…</span>}
+      <div
+        className="pdf-canvas-wrap"
+        hidden={status !== "ready"}
+        style={{ width: `${(zoom / defaultPdfZoom) * 100}%` }}
+      >
+        <canvas ref={canvasRef} />
       </div>
-      {viewerSheet && (
-        <div className="pdf-tools" aria-label="Масштаб PDF">
-          <button type="button" aria-label="Уменьшить масштаб" disabled={zoom <= 0.75} onClick={() => setZoom((value) => Math.max(0.75, Number((value - 0.2).toFixed(2))))}>−</button>
-          <span>{Math.round((zoom / 1.35) * 100)}%</span>
-          <button type="button" aria-label="Увеличить масштаб" disabled={zoom >= 3} onClick={() => setZoom((value) => Math.min(3, Number((value + 0.2).toFixed(2))))}>+</button>
-          <button type="button" className="pdf-reset" onClick={() => setZoom(1.35)}>Сбросить</button>
-          <span className="pdf-pan-hint">При увеличении перемещайтесь прокруткой.</span>
+      {status === "error" && (
+        <div className="viewer-empty" role="alert">
+          <strong>PDF недоступен</strong>
+          <span>Не удалось открыть лист. Проверьте, что исходный файл доступен.</span>
         </div>
       )}
-      {hasBothSources && (
-        <div className="source-side-switch" role="group" aria-label="Источник расхождения">
-          <span>Смотреть источник:</span>
-          <button type="button" className={sourceSide === "left" ? "active" : ""} onClick={() => setSourceSide("left")}>ПД</button>
-          <button type="button" className={sourceSide === "right" ? "active" : ""} onClick={() => setSourceSide("right")}>РД</button>
-        </div>
-      )}
-      <div className="paper" aria-label="Область просмотра PDF">
-        {!viewerSheet && (
-          <div className="viewer-empty">
-            <strong>Выберите лист или расхождение</strong>
-            <span>После загрузки и обработки здесь откроется лист PDF.</span>
-          </div>
-        )}
-        {viewerSheet && (
-          <div className="pdf-page">
-            {isRendering && <span className="pdf-status">Загрузка PDF…</span>}
-            <div className="pdf-canvas-wrap">
-              <canvas ref={canvasRef} />
-            </div>
-            {renderError && (
-              <div className="viewer-empty">
-                <strong>PDF недоступен</strong>
-                <span>{renderError}</span>
-              </div>
-            )}
-          </div>
-        )}
+    </div>
+  );
+}
+
+function pdfSource(position: Discrepancy["left_position"] | undefined, sheets: ReadonlyMap<string, Sheet>, sheet?: Sheet | null) {
+  const sheetId = position?.sheet_id ?? sheet?.id;
+  if (!sheetId) return null;
+  const sourceSheet = sheets.get(sheetId) ?? (sheet?.id === sheetId ? sheet : undefined);
+  const pageNumber = sourceSheet?.page_number ?? position?.bbox?.page;
+  if (pageNumber === undefined) return null;
+  return { sheetId, pageNumber, label: `${sourceSheet?.file_name ? `${sourceSheet.file_name}, ` : ""}страница ${pageNumber}` };
+}
+
+function PdfSourcePane({ side, source, zoom }: {
+  side: SourceSide;
+  source: NonNullable<ReturnType<typeof pdfSource>>;
+  zoom: number;
+}) {
+  const label = `Лист ${sourceSideLabel[side]}`;
+  return (
+    <section className="pdf-source-pane" aria-label={label}>
+      <div className="pdf-source-heading">
+        <strong>{label}</strong>
+        <span className="sheet-label">{source.label}</span>
+      </div>
+      <div className="paper paper-fit" tabIndex={0} role="group" aria-label={`Прокрутка листа ${sourceSideLabel[side]}`}>
+        <PdfPage key={`${source.sheetId}:${source.pageNumber}`} sheetId={source.sheetId} pageNumber={source.pageNumber} zoom={zoom} />
       </div>
     </section>
   );
 }
 
-function ComparisonPanel({ projectId }: { projectId: string }) {
+function PdfPreview({
+  sheet,
+  position,
+  selection,
+  sheets,
+  viewerRef,
+  onSideChange,
+  onReturn,
+}: {
+  sheet: Sheet | null;
+  position: Position | null;
+  selection: DiscrepancySelection | null;
+  sheets: ReadonlyMap<string, Sheet>;
+  viewerRef: Ref<HTMLElement>;
+  onSideChange: (side: SourceSide) => void;
+  onReturn: () => void;
+}) {
+  const [zoom, setZoom] = useState(defaultPdfZoom);
+  const [pairedId, setPairedId] = useState<string | null>(null);
+  const [wideViewer, setWideViewer] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia("(min-width: 1200px)");
+    const update = () => setWideViewer(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
+  const leftSource = pdfSource(selection?.item.left_position, sheets);
+  const rightSource = pdfSource(selection?.item.right_position, sheets);
+  const source = selection
+    ? (selection.side === "left" ? leftSource : rightSource)
+    : pdfSource(position, sheets, sheet);
+  const canPair = Boolean(wideViewer && leftSource && rightSource);
+  const paired = canPair && selection?.item.id === pairedId;
+  const openSide = (side: SourceSide) => {
+    setPairedId(null);
+    onSideChange(side);
+  };
+
+  return (
+    <section id="pdf-viewer" className="panel viewer" aria-labelledby="viewer-title" tabIndex={-1} ref={viewerRef}>
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">Проверка на листе</p>
+          <h2 id="viewer-title">PDF-просмотр</h2>
+        </div>
+        {source && !paired && (
+          <span className="sheet-label" aria-live="polite">
+            {selection && `${sourceSideLabel[selection.side]} · `}
+            {source.label}
+          </span>
+        )}
+      </div>
+      {selection && (
+        <div className="source-side-switch" role="group" aria-label="Источник расхождения">
+          {leftSource && <button type="button" aria-pressed={!paired && selection.side === "left"} onClick={() => openSide("left")}>ПД</button>}
+          {rightSource && <button type="button" aria-pressed={!paired && selection.side === "right"} onClick={() => openSide("right")}>РД</button>}
+          {canPair && (
+            <button type="button" className="pdf-mode" onClick={() => setPairedId(paired ? null : selection.item.id)}>
+              {paired ? "Открыть один лист" : "Показать ПД и РД рядом"}
+            </button>
+          )}
+          <button type="button" className="source-return-button" onClick={onReturn}>К расхождению</button>
+        </div>
+      )}
+      {sheet && !position && !selection && (
+        <div className="source-side-switch">
+          <button type="button" onClick={() => {
+            const editor = document.getElementById("registry-editor") as HTMLDetailsElement | null;
+            if (editor) { editor.open = true; editor.focus(); }
+          }}>К обозначениям листа</button>
+        </div>
+      )}
+      {(source || paired) && (
+        <div className="pdf-tools" aria-label="Масштаб PDF">
+          <button type="button" aria-label="Уменьшить масштаб" disabled={zoom <= 0.75} onClick={() => setZoom((value) => Math.max(0.75, Number((value - 0.2).toFixed(2))))}>−</button>
+          <span>{Math.round((zoom / defaultPdfZoom) * 100)}%</span>
+          <button type="button" aria-label="Увеличить масштаб" disabled={zoom >= maxPdfZoom} onClick={() => setZoom((value) => Math.min(maxPdfZoom, Number((value + 0.2).toFixed(2))))}>+</button>
+          <button type="button" className="pdf-reset" onClick={() => setZoom(defaultPdfZoom)}>Сбросить</button>
+          <span className="pdf-pan-hint">При увеличении перемещайтесь прокруткой.</span>
+        </div>
+      )}
+      {paired && leftSource && rightSource ? (
+        <div className="pdf-source-pair">
+          <PdfSourcePane side="left" source={leftSource} zoom={zoom} />
+          <PdfSourcePane side="right" source={rightSource} zoom={zoom} />
+        </div>
+      ) : (
+        <div className={source ? "paper paper-fit" : "paper paper-empty"} tabIndex={source ? 0 : undefined} role="group" aria-label="Область просмотра PDF">
+          {source ? (
+            <PdfPage key={`${source.sheetId}:${source.pageNumber}`} sheetId={source.sheetId} pageNumber={source.pageNumber} zoom={zoom} />
+          ) : selection || position ? (
+            <div className="viewer-empty">
+              <strong>Лист пока недоступен</strong>
+              <span>Не удалось определить страницу источника.</span>
+            </div>
+          ) : (
+            <div className="viewer-empty">
+              <strong>Выберите лист или позицию в расхождении</strong>
+              <span>После загрузки и обработки здесь откроется лист PDF.</span>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ComparisonPanel({
+  projectId,
+  preferredSetId,
+  selectedRunId,
+  onRunSelect,
+  onDocumentSetDeleted,
+}: {
+  projectId: string;
+  preferredSetId: string;
+  selectedRunId: string;
+  onRunSelect: (runId: string) => void;
+  onDocumentSetDeleted: (setId: string, affectedRunIds: string[]) => void;
+}) {
   const client = useQueryClient();
   const documentSets = useQuery({
     queryKey: ["documentSets", projectId],
     queryFn: () => api.listDocumentSets(projectId),
   });
+  const runs = useQuery({
+    queryKey: ["comparisonRuns", projectId],
+    queryFn: () => api.listComparisonRuns(projectId),
+  });
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
   const [jobId, setJobId] = useState<string | null>(null);
+  const [jobRunning, setJobRunning] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmRerun, setConfirmRerun] = useState(false);
+  const appliedPreferredSetId = useRef("");
+  const orderedSets = useMemo(
+    () => [...(documentSets.data ?? [])].sort((a, b) =>
+      new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()
+    ),
+    [documentSets.data],
+  );
+  const pdSets = orderedSets.filter((item) => item.type === "PD");
+  const rdSets = orderedSets.filter((item) => item.type === "RD");
   useEffect(() => {
-    const sets = documentSets.data ?? [];
-    if (!left) setLeft(sets.find((item) => item.type === "PD")?.id ?? "");
-    if (!right) setRight(sets.find((item) => item.type === "RD")?.id ?? "");
-  }, [documentSets.data, left, right]);
+    setLeft((current) => pdSets.some((item) => item.id === current) ? current : pdSets[0]?.id ?? "");
+    setRight((current) => rdSets.some((item) => item.id === current) ? current : rdSets[0]?.id ?? "");
+  }, [orderedSets]);
+  useEffect(() => {
+    if (!preferredSetId || appliedPreferredSetId.current === preferredSetId) return;
+    const set = orderedSets.find((item) => item.id === preferredSetId);
+    if (!set) return;
+    if (set.type === "PD") setLeft(set.id);
+    else setRight(set.id);
+    appliedPreferredSetId.current = preferredSetId;
+  }, [orderedSets, preferredSetId]);
   const compare = useMutation({
     mutationFn: () => api.compare(projectId, left, right),
-    onSuccess: (job) => setJobId(job.id),
+    onSuccess: (job) => {
+      setConfirmRerun(false);
+      setJobId(job.id);
+      setJobRunning(true);
+    },
   });
-  const finish = () =>
-    void Promise.all([
+  const finish = useCallback(async (job: Job) => {
+    setJobRunning(false);
+    if (job.status !== "succeeded") return;
+    await Promise.all([
       client.invalidateQueries({ queryKey: ["discrepancies", projectId] }),
       client.invalidateQueries({ queryKey: ["comparisonRuns", projectId] }),
     ]);
-  const pdSets = (documentSets.data ?? []).filter((item) => item.type === "PD");
-  const rdSets = (documentSets.data ?? []).filter((item) => item.type === "RD");
+    const runId = job.result?.comparison_run_id;
+    if (typeof runId === "string") {
+      onRunSelect(runId);
+      document.getElementById("discrepancy-title")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [client, onRunSelect, projectId]);
+  const deleteSet = useMutation({
+    mutationFn: (setId: string) => api.deleteDocumentSet(projectId, setId),
+    onSuccess: async (_, setId) => {
+      const affectedRunIds = (runs.data ?? [])
+        .filter((run) => run.left_document_set_id === setId || run.right_document_set_id === setId)
+        .map((run) => run.id);
+      setConfirmDeleteId(null);
+      setConfirmRerun(false);
+      setLeft((current) => current === setId ? "" : current);
+      setRight((current) => current === setId ? "" : current);
+      client.setQueryData<ComparisonRun[]>(["comparisonRuns", projectId], (current) =>
+        current?.filter((run) => !affectedRunIds.includes(run.id))
+      );
+      client.setQueryData<DocumentSet[]>(["documentSets", projectId], (current) =>
+        current?.filter((set) => set.id !== setId)
+      );
+      onDocumentSetDeleted(setId, affectedRunIds);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["documentSets", projectId] }),
+        client.invalidateQueries({ queryKey: ["comparisonRuns", projectId] }),
+        client.invalidateQueries({ queryKey: ["allSheets", projectId] }),
+        client.invalidateQueries({ queryKey: ["sheets", projectId] }),
+        client.invalidateQueries({ queryKey: ["positions", projectId] }),
+        client.invalidateQueries({ queryKey: ["discrepancies", projectId] }),
+      ]);
+    },
+  });
+  const hasBothSets = pdSets.length > 0 && rdSets.length > 0;
+  const hasSelectedPair = pdSets.some((set) => set.id === left) && rdSets.some((set) => set.id === right);
+  const pairRuns = (runs.data ?? []).filter((run) =>
+    run.left_document_set_id === left && run.right_document_set_id === right
+  );
+  const latestPairRun = pairRuns[0];
+  const formatDate = (value?: string) => value
+    ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" }).format(new Date(value))
+    : "дата неизвестна";
+  const renderSetChoices = (type: DocumentSetType, sets: DocumentSet[], selectedId: string, onSelect: (id: string) => void) => (
+    <fieldset className="comparison-set-group">
+      <legend>{type === "PD" ? "Исходный комплект ПД / КР" : "Сравниваемый комплект РД / КЖ"}</legend>
+      {sets.length === 0 ? (
+        <p className="empty">{type === "PD" ? "ПД ещё не загружен" : "РД ещё не загружен"}</p>
+      ) : (
+        <div className="comparison-set-list">
+          {sets.map((set) => {
+            const affectedCount = (runs.data ?? []).filter((run) =>
+              run.left_document_set_id === set.id || run.right_document_set_id === set.id
+            ).length;
+            const deleting = confirmDeleteId === set.id;
+            return (
+              <div key={set.id} className={`comparison-set-card${selectedId === set.id ? " is-selected" : ""}`}>
+                <div className="comparison-set-heading">
+                  <input
+                    id={`set-choice-${set.id}`}
+                    type="radio"
+                    name={`set-choice-${type}`}
+                    checked={selectedId === set.id}
+                    onChange={() => { onSelect(set.id); setConfirmRerun(false); }}
+                  />
+                  <label htmlFor={`set-choice-${set.id}`}>
+                    <strong>{set.file_names.length === 1 ? set.file_names[0] : `${set.file_names.length} PDF в комплекте`}</strong>
+                    <small>Загружен {formatDate(set.created_at)} · {set.sheet_count} листов</small>
+                  </label>
+                  <button
+                    type="button"
+                    className="comparison-set-delete"
+                    aria-label={`Удалить комплект ${set.file_names.join(", ")}`}
+                    disabled={deleteSet.isPending || runs.isPending || runs.isError}
+                    onClick={() => setConfirmDeleteId(deleting ? null : set.id)}
+                  >
+                    Удалить
+                  </button>
+                </div>
+                {set.file_names.length > 1 && <ul className="comparison-file-names">{set.file_names.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul>}
+                {deleting && (
+                  <div className="comparison-delete-confirm" role="group" aria-label="Подтвердить удаление комплекта">
+                    <p>Удалить эти PDF и связанные данные?</p>
+                    <ul>{set.file_names.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul>
+                    <p>Связанных запусков сверки: {affectedCount}. Их результаты и решения тоже исчезнут.</p>
+                    <div className="comparison-action-row">
+                      <button type="button" className="menu-danger-action" disabled={deleteSet.isPending} onClick={() => deleteSet.mutate(set.id)}>Удалить комплект</button>
+                      <button type="button" className="secondary-button" onClick={() => setConfirmDeleteId(null)}>Отмена</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </fieldset>
+  );
   return (
     <section className="panel comparison" aria-labelledby="comparison-title">
       <div>
         <p className="eyebrow">Шаг 3</p>
-        <h2 id="comparison-title">Запустите сверку</h2>
+        <h2 id="comparison-title">Выберите комплекты и сверьте</h2>
+        <p className="comparison-intro">Выберите по одному загруженному комплекту с каждой стороны. Уже готовую сверку можно открыть без повторной обработки.</p>
       </div>
       {documentSets.isError && <ErrorMessage error={documentSets.error} />}
-      {documentSets.data && documentSets.data.length < 2 && (
-        <EmptyState>
-          Загрузите один комплект ПД и один РД, чтобы начать сверку.
-        </EmptyState>
+      {runs.isError && <ErrorMessage error={runs.error} />}
+      {documentSets.data && (
+        <div className="comparison-sets">
+          {renderSetChoices("PD", pdSets, left, setLeft)}
+          {renderSetChoices("RD", rdSets, right, setRight)}
+        </div>
       )}
-      {documentSets.data && documentSets.data.length >= 2 && (
-        <>
-          <div className="comparison-fields">
-            <label>
-              ПД · исходный комплект
-              <select
-                value={left}
-                onChange={(event) => setLeft(event.target.value)}
-              >
-                {pdSets.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    ПД · {item.file_count} файл(а)
-                    {item.created_at
-                      ? ` · ${new Intl.DateTimeFormat("ru-RU", { dateStyle: "short" }).format(new Date(item.created_at))}`
-                      : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              РД · сравниваемый комплект
-              <select
-                value={right}
-                onChange={(event) => setRight(event.target.value)}
-              >
-                {rdSets.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    РД · {item.file_count} файл(а)
-                    {item.created_at
-                      ? ` · ${new Intl.DateTimeFormat("ru-RU", { dateStyle: "short" }).format(new Date(item.created_at))}`
-                      : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+      {deleteSet.isError && <ErrorMessage error={deleteSet.error} />}
+      {hasSelectedPair && (
+        <div className="comparison-launch">
+          <div className="comparison-pair-summary">
+            <strong>Выбраны {pdSets.find((set) => set.id === left)?.file_names.join(", ")} → {rdSets.find((set) => set.id === right)?.file_names.join(", ")}</strong>
+            {latestPairRun ? (
+              <span>Эта пара уже сверялась {formatDate(latestPairRun.created_at)}. Готовых запусков: {pairRuns.length}. Новая сверка учтёт последние исправления позиций.</span>
+            ) : (
+              <span>Эта пара ещё не сверялась.</span>
+            )}
           </div>
-          <button
-            disabled={!pdSets.some((item) => item.id === left) || !rdSets.some((item) => item.id === right) || compare.isPending}
-            onClick={() => compare.mutate()}
-          >
-            {compare.isPending ? "Запускаем…" : "Сверить комплекты"}
-          </button>
-        </>
+          {latestPairRun && (
+            <button
+              type="button"
+              onClick={() => {
+                onRunSelect(latestPairRun.id);
+                document.getElementById("discrepancy-title")?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              {selectedRunId === latestPairRun.id ? "Перейти к готовому результату" : "Показать готовый результат"}
+            </button>
+          )}
+          {!latestPairRun && (
+            <button type="button" disabled={compare.isPending || jobRunning} onClick={() => compare.mutate()}>
+              {compare.isPending || jobRunning ? "Сверяем…" : "Сверить выбранные комплекты"}
+            </button>
+          )}
+          {latestPairRun && !confirmRerun && (
+            <button type="button" className="secondary-button" disabled={compare.isPending || jobRunning} onClick={() => setConfirmRerun(true)}>Запустить новую сверку</button>
+          )}
+          {latestPairRun && confirmRerun && (
+            <div className="comparison-rerun-confirm" role="group" aria-label="Подтвердить повторную сверку">
+              <p>Создать ещё один запуск для выбранной пары? Старые результаты сохранятся в истории.</p>
+              <div className="comparison-action-row">
+                <button type="button" disabled={compare.isPending || jobRunning} onClick={() => compare.mutate()}>Создать новый запуск</button>
+                <button type="button" className="secondary-button" onClick={() => setConfirmRerun(false)}>Отмена</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      {documentSets.data && !hasBothSets && (
+        <EmptyState>{pdSets.length ? "Загрузите комплект РД, чтобы начать сверку." : rdSets.length ? "Загрузите комплект ПД, чтобы начать сверку." : "Загрузите один комплект ПД и один РД, чтобы начать сверку."}</EmptyState>
       )}
       {compare.isError && <ErrorMessage error={compare.error} />}
-      {jobId && <JobProgress jobId={jobId} onComplete={() => finish()} />}
+      {jobId && <JobProgress jobId={jobId} onComplete={finish} />}
     </section>
   );
 }
 
 function Workspace({ project }: { project: Project }) {
   const [sheet, setSheet] = useState<Sheet | null>(null);
-  const [discrepancy, setDiscrepancy] = useState<Discrepancy | null>(null);
+  const [selection, setSelection] = useState<DiscrepancySelection | null>(null);
   const [position, setPosition] = useState<Position | null>(null);
-  const [positionSide, setPositionSide] = useState<"ПД" | "РД" | null>(null);
   const [preferredPositionSetId, setPreferredPositionSetId] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
+  const viewerRef = useRef<HTMLElement>(null);
+  const sourceButtonRef = useRef<HTMLButtonElement>(null);
   const allSheets = useQuery({
     queryKey: ["allSheets", project.id],
     queryFn: () => api.listSheets(project.id, new URLSearchParams()),
   });
+  const comparisonRuns = useQuery({
+    queryKey: ["comparisonRuns", project.id],
+    queryFn: () => api.listComparisonRuns(project.id),
+  });
+  const selectedRunExists = comparisonRuns.data?.some((run) => run.id === selectedRunId) ?? false;
+  const sheetsById = useMemo(() => new Map(allSheets.data?.map((item) => [item.id, item])), [allSheets.data]);
+  const changeRun = useCallback((runId: string) => {
+    setSelectedRunId(runId);
+    setSelection(null);
+  }, []);
+  const documentSetDeleted = useCallback((setId: string, affectedRunIds: string[]) => {
+    setSheet((current) => current?.document_set_id === setId ? null : current);
+    setPosition(null);
+    setSelection(null);
+    setPreferredPositionSetId((current) => current === setId ? "" : current);
+    setSelectedRunId((current) => affectedRunIds.includes(current) ? "" : current);
+  }, []);
+
   return (
     <main className="workspace">
       <header className="workspace-header">
@@ -1549,21 +2004,36 @@ function Workspace({ project }: { project: Project }) {
         </div>
         <div className="exports">
           <span>Черновой протокол</span>
-          <a href={api.protocolUrl(project.id, "xlsx", selectedRunId || undefined)}>XLSX</a>
-          <a href={api.protocolUrl(project.id, "pdf", selectedRunId || undefined)}>PDF</a>
+          {selectedRunExists ? (
+            <>
+              <a href={api.protocolUrl(project.id, "xlsx", selectedRunId)}>XLSX</a>
+              <a href={api.protocolUrl(project.id, "pdf", selectedRunId)}>PDF</a>
+            </>
+          ) : <small>Доступен после сверки</small>}
         </div>
       </header>
       <div className="top-grid">
         <UploadPanel projectId={project.id} onProcessedSet={setPreferredPositionSetId} />
-        <ComparisonPanel projectId={project.id} />
+        <ComparisonPanel
+          projectId={project.id}
+          preferredSetId={preferredPositionSetId}
+          selectedRunId={selectedRunId}
+          onRunSelect={changeRun}
+          onDocumentSetDeleted={documentSetDeleted}
+        />
       </div>
       <SheetRegistry
         projectId={project.id}
+        preferredSetId={preferredPositionSetId}
+        onClearSheet={() => {
+          setSheet(null);
+          setPosition(null);
+          setSelection(null);
+        }}
         onPickSheet={(nextSheet) => {
           setSheet(nextSheet);
-          setDiscrepancy(null);
+          setSelection(null);
           setPosition(null);
-          setPositionSide(null);
         }}
       />
       <PositionReviewPanel
@@ -1571,58 +2041,78 @@ function Workspace({ project }: { project: Project }) {
         preferredSetId={preferredPositionSetId}
         onOpenPosition={(nextPosition, sourceSheet) => {
           setPosition(nextPosition);
-          setPositionSide(null);
-          setDiscrepancy(null);
-          setSheet(sourceSheet ?? allSheets.data?.find((candidate) => candidate.id === nextPosition.sheet_id) ?? null);
+          setSelection(null);
+          setSheet(sourceSheet ?? null);
+          viewerRef.current?.focus();
         }}
       />
       <div className="review-grid">
         <DiscrepancyPanel
           projectId={project.id}
+          sheets={sheetsById}
+          selection={selection}
           selectedRunId={selectedRunId}
-          onRunChange={setSelectedRunId}
-          onOpenCandidate={(candidate, side) => {
-            setPosition(candidate);
-            setPositionSide(side === "left" ? "ПД" : "РД");
-            setDiscrepancy(null);
-            setSheet(allSheets.data?.find((item) => item.id === candidate.sheet_id) ?? null);
+          onRunChange={changeRun}
+          onPairChange={(id) => {
+            setSelection((current) => current?.item.id === id ? null : current);
           }}
-          onSelect={(item) => {
-            setDiscrepancy(item);
+          onSelect={(item, side, button) => {
+            setSelection({ item, side });
             setPosition(null);
-            setPositionSide(null);
-            setSheet(
-              allSheets.data?.find(
-                (candidate) => candidate.id === item.sheet_id
-              ) ?? null
-            );
+            setSheet(null);
+            sourceButtonRef.current = button;
+            if (!window.matchMedia("(min-width: 1200px)").matches) viewerRef.current?.focus();
           }}
         />
-        <PdfPreview sheet={sheet} discrepancy={discrepancy} position={position} positionSide={positionSide} sheets={allSheets.data ?? []} />
+        <PdfPreview
+          sheet={sheet}
+          position={position}
+          selection={selection}
+          sheets={sheetsById}
+          viewerRef={viewerRef}
+          onSideChange={(side) => setSelection((current) => current ? { ...current, side } : null)}
+          onReturn={() => {
+            const button = sourceButtonRef.current;
+            if (button?.isConnected) button.focus();
+            else document.getElementById("discrepancy-title")?.focus();
+          }}
+        />
       </div>
     </main>
   );
 }
 
 export function App() {
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [selectedProject, setSelectedProject] = useState<Project | null>(readSelectedProject);
+  const createProjectInputRef = useRef<HTMLInputElement>(null);
+  const selectProject = useCallback((project: Project | null) => {
+    setSelectedProject(project);
+  }, []);
+  useEffect(() => {
+    try {
+      if (selectedProject) window.localStorage.setItem(selectedProjectStorageKey, JSON.stringify(selectedProject));
+      else window.localStorage.removeItem(selectedProjectStorageKey);
+    } catch {
+      // выбор проекта продолжает работать, даже если хранилище браузера недоступно
+    }
+  }, [selectedProject]);
   return (
     <div className="app-shell">
       <ProjectSidebar
         selected={selectedProject}
-        onSelect={setSelectedProject}
+        onSelect={selectProject}
+        createInputRef={createProjectInputRef}
       />
       {selectedProject ? (
         <Workspace key={selectedProject.id} project={selectedProject} />
       ) : (
         <main className="welcome">
-          <p className="eyebrow">MVP</p>
-          <h1>Сверка ПД/КР и РД/КЖ</h1>
-          <p>
-            Создайте проект, затем загрузите векторные PDF-комплекты. Система
-            подготовит черновой протокол, а финальное решение останется за
-            инспектором.
-          </p>
+          <div className="welcome-card">
+            <p className="eyebrow">Начало работы</p>
+            <h1>Создайте проект для сверки</h1>
+            <p>Добавьте проектную и рабочую документацию, чтобы сопоставить позиции и подготовить черновик протокола. Уже созданный проект можно выбрать в боковой панели слева.</p>
+            <button type="button" onClick={() => createProjectInputRef.current?.focus()}>Создать проект</button>
+          </div>
         </main>
       )}
     </div>

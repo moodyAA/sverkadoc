@@ -35,11 +35,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+    const fallback = response.status === 413 && init?.body instanceof FormData
+      ? "Комплект слишком большой. Уменьшите суммарный размер PDF и повторите загрузку."
+      : "Не удалось выполнить запрос";
     const detail = Array.isArray(body?.detail)
       ? body.detail.map((item) => item.msg ?? "Некорректные данные").join(", ")
       : typeof body?.detail === "string"
         ? body.detail
-        : "Не удалось выполнить запрос";
+        : fallback;
     throw new ApiError(detail, response.status);
   }
 
@@ -57,8 +60,12 @@ export const api = {
   archiveProject: (id: string) => request<Project>(`/projects/${id}/archive`, { method: "POST" }),
   restoreProject: (id: string) => request<Project>(`/projects/${id}/restore`, { method: "POST" }),
   listDocumentSets: (projectId: string) => request<DocumentSet[]>(`/projects/${projectId}/document-sets`),
+  deleteDocumentSet: (projectId: string, documentSetId: string) =>
+    request<void>(`/projects/${projectId}/document-sets/${documentSetId}`, { method: "DELETE" }),
   listSheets: (projectId: string, params: URLSearchParams) =>
     request<Sheet[]>(`/projects/${projectId}/sheets?${params.toString()}`),
+  updateSheet: (sheetId: string, patch: { code?: string | null; section?: string | null; mark?: string | null }) =>
+    request<Sheet>(`/sheets/${sheetId}`, { method: "PATCH", body: JSON.stringify(patch) }),
   listPositions: (projectId: string, params: URLSearchParams) =>
     request<Position[]>(`/projects/${projectId}/positions?${params.toString()}`),
   updatePosition: (
