@@ -22,9 +22,10 @@ os.environ.setdefault("STORAGE_DIR", str(_runtime_dir / "uploads"))
 @pytest.fixture()
 def client():
     """создаёт отдельный клиент без postgres и сети."""
+    from fastapi.testclient import TestClient
+
     from app.database import Base, engine
     from app.main import app
-    from fastapi.testclient import TestClient
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)

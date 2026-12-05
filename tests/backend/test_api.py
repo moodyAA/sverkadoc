@@ -133,6 +133,32 @@ def test_upload_rejects_duplicate_file_names(client, project_id: str, text_pdf: 
     assert "Повторяющееся" in response.json()["detail"]
 
 
+def test_upload_checks_total_size_for_the_document_set(client, project_id: str, text_pdf: bytes, monkeypatch) -> None:
+    from app.config import settings
+
+    endpoint = f"/api/v1/projects/{project_id}/document-sets"
+    files = [
+        ("files", ("kr1.pdf", text_pdf, "application/pdf")),
+        ("files", ("kr2.pdf", text_pdf, "application/pdf")),
+    ]
+    total_bytes = 2 * len(text_pdf)
+    monkeypatch.setattr(settings, "max_upload_total_bytes", total_bytes - 1)
+
+    too_large = client.post(endpoint, data={"type": "PD"}, files=files)
+
+    assert too_large.status_code == 413
+    assert "Общий размер" in too_large.json()["detail"]
+    assert client.get(endpoint).json() == []
+
+    monkeypatch.setattr(settings, "max_upload_total_bytes", total_bytes)
+    accepted = client.post(endpoint, data={"type": "PD"}, files=files)
+
+    assert accepted.status_code == 202, accepted.text
+    job = client.get(f"/api/v1/jobs/{accepted.json()['id']}").json()
+    assert job["status"] == "succeeded", job
+    assert job["result"]["file_count"] == 2
+
+
 def test_upload_rejects_pdf_without_text_layer(client, project_id: str, blank_pdf: bytes) -> None:
     response = client.post(
         f"/api/v1/projects/{project_id}/document-sets",

@@ -100,6 +100,7 @@ class DocumentSetOut(BaseModel):
     id: str
     type: Literal["PD", "RD"]
     file_count: int
+    file_names: list[str]
     sheet_count: int
     created_at: datetime
 

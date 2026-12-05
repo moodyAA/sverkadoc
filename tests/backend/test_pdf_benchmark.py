@@ -193,3 +193,19 @@ def test_low_confidence_candidate_stays_marked_for_inspector_review() -> None:
 
     assert len(candidates) == 1
     assert candidates[0].confidence < 0.75
+    assert candidates[0].quantity == 2
+    assert candidates[0].unit == "шт"
+
+
+def test_fallback_does_not_read_drawing_dimensions_as_a_position() -> None:
+    text = "2 2 1300 76 1248 76 L=1248 1225 1400"
+    page = ExtractedPage(
+        page_number=1,
+        text=text,
+        code=None,
+        section=None,
+        mark=None,
+        blocks=(ExtractedBlock(text, 0.08, 0.3, 0.7, 0.02),),
+    )
+
+    assert extract_position_candidates(page) == []

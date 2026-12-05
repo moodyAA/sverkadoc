@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -18,7 +20,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -56,8 +58,9 @@ from .schemas import (
 )
 from .services.comparison import ComparisonFinding, find_differences
 from .services.pdf import PdfValidationError, extract_pdf_pages, extract_position_candidates
-from .services.protocol import build_pdf, build_xlsx
+from .services.protocol import PositionSource, ProtocolContext, SourceFile, build_pdf, build_xlsx
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="СверкаДок API", version="0.1.0", openapi_url="/api/v1/openapi.json")
 app.add_middleware(
     CORSMiddleware,
@@ -212,6 +215,7 @@ async def upload_document_set(
         raise HTTPException(status_code=422, detail="Добавьте хотя бы один PDF")
     uploads: list[tuple[str, bytes]] = []
     uploaded_names: set[str] = set()
+    total_bytes = 0
     for upload in files:
         if not upload.filename or not upload.filename.lower().endswith(".pdf"):
             raise HTTPException(status_code=422, detail="Разрешены только PDF-файлы")
@@ -219,16 +223,30 @@ async def upload_document_set(
         if safe_name in uploaded_names:
             raise HTTPException(status_code=422, detail=f"Повторяющееся имя файла: {safe_name}")
         uploaded_names.add(safe_name)
-        content = await upload.read()
+        remaining_bytes = settings.max_upload_total_bytes - total_bytes
+        content = await upload.read(min(settings.max_upload_bytes, remaining_bytes) + 1)
         if not content:
             raise HTTPException(status_code=422, detail=f"Файл {upload.filename} пуст")
         if len(content) > settings.max_upload_bytes:
-            raise HTTPException(status_code=422, detail=f"Файл {upload.filename} превышает допустимый размер")
+            limit_mb = settings.max_upload_bytes / (1024 * 1024)
+            raise HTTPException(
+                status_code=422,
+                detail=f"Файл {safe_name} превышает допустимый размер {limit_mb:g} МБ",
+            )
+        total_bytes += len(content)
+        if total_bytes > settings.max_upload_total_bytes:
+            limit_mb = settings.max_upload_total_bytes / (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Общий размер PDF в комплекте превышает {limit_mb:g} МБ",
+            )
+        uploads.append((safe_name, content))
+
+    for safe_name, content in uploads:
         try:
             extract_pdf_pages(content)
         except PdfValidationError as error:
-            raise HTTPException(status_code=422, detail=f"{upload.filename}: {error}") from error
-        uploads.append((safe_name, content))
+            raise HTTPException(status_code=422, detail=f"{safe_name}: {error}") from error
 
     job = Job(project_id=project_id, task_type="process_document_set", status="queued", progress=0, message="Комплект ожидает обработки")
     document_set = DocumentSet(project_id=project_id, type=type)
@@ -255,113 +273,216 @@ async def upload_document_set(
 
 
 def _process_document_set_from_payload(job_id: str) -> None:
-    session = SessionLocal()
-    try:
+    staged: list[tuple[str, Path]] = []
+    cleanup_paths: set[Path] = set()
+    document_paths: set[Path] = set()
+    document_set_id: str | None = None
+    with SessionLocal() as session:
         job = session.get(Job, job_id)
-        if not job or job.task_type != "process_document_set" or not job.payload:
+        if not job or job.task_type != "process_document_set" or job.status not in {"queued", "running"}:
             return
-        payload = json.loads(job.payload)
-        document_set_id = payload["document_set_id"]
-        staged = payload["files"]
-        uploads = [(item["name"], Path(item["path"]).read_bytes()) for item in staged]
-    except Exception:  # noqa: BLE001 - при ошибке восстановления задачи сохранить понятное состояние.
-        failed = session.get(Job, job_id)
-        if failed:
-            failed.status = "failed"
-            failed.progress = 100
-            failed.message = "Не удалось восстановить файлы задачи. Загрузите комплект повторно."
-            failed.payload = None
-            session.commit()
-        return
-    finally:
-        session.close()
-    try:
-        _process_document_set(job_id, document_set_id, uploads)
-    finally:
-        for item in staged:
-            Path(item["path"]).unlink(missing_ok=True)
+        error_message = "Не удалось восстановить файлы задачи. Загрузите комплект повторно."
+        try:
+            payload = json.loads(job.payload or "{}")
+            stored_set_id = payload["document_set_id"]
+            if not isinstance(stored_set_id, str):
+                raise TypeError("некорректный комплект в задаче")
+            document_set = session.get(DocumentSet, stored_set_id)
+            if not document_set or document_set.project_id != job.project_id:
+                raise ValueError("комплект задачи не найден")
+            document_set_id = document_set.id
+            for item in payload["files"]:
+                name = item["name"]
+                staged.append((name, Path(item["path"])))
+                document_paths.add(settings.storage_dir / f"{document_set_id}-{name}")
+            uploads = [(name, path.read_bytes()) for name, path in staged]
 
-
-def _process_document_set(job_id: str, document_set_id: str, uploads: list[tuple[str, bytes]]) -> None:
-    """обработать принятую загрузку отдельно от запроса и сохранить состояние задачи."""
-    session = SessionLocal()
-    created_paths: list[Path] = []
-    position_count = 0
-    sheet_count = 0
-    try:
-        job = session.get(Job, job_id)
-        if not job:
-            return
-        job.status, job.progress, job.message = "running", 10, "Обработка PDF началась"
-        session.commit()
-        for index, (safe_name, content) in enumerate(uploads, start=1):
-            target = settings.storage_dir / f"{document_set_id}-{safe_name}"
-            target.write_bytes(content)
-            created_paths.append(target)
-            session.add(StoredFile(document_set_id=document_set_id, original_name=safe_name, storage_path=str(target)))
-            pages = extract_pdf_pages(content)
-            for page in pages:
-                sheet = Sheet(
-                    document_set_id=document_set_id,
-                    page_number=page.page_number,
-                    code=page.code,
-                    section=page.section,
-                    mark=page.mark,
-                    file_name=safe_name,
-                )
-                session.add(sheet)
-                session.flush()
-                candidates = extract_position_candidates(page)
-                position_count += len(candidates)
-                _store_position_candidates(session, sheet, candidates)
-                sheet_count += 1
-            job.progress = min(90, 10 + int(index / len(uploads) * 80))
-            job.message = f"Обработан файл {index} из {len(uploads)}"
+            error_message = "Не удалось обработать комплект"
+            job.status, job.progress, job.message = "running", 10, "Обработка PDF началась"
             session.commit()
-        if position_count == 0:
-            raise PdfValidationError(
-                "Не удалось извлечь ни одной позиции спецификации; комплект нельзя считать обработанным"
-            )
-        job.status, job.progress, job.message = "succeeded", 100, f"Комплект обработан: {position_count} позиций"
-        job.result = json.dumps(
-            {
+
+            # убрать записи, которые могли остаться от прошлой обработки по файлам.
+            previous_paths = _clear_document_set_contents(session, document_set_id)
+            sheet_count, position_count = _process_document_set(session, document_set_id, uploads)
+            job.status, job.progress, job.message = "succeeded", 100, f"Комплект обработан: {position_count} позиций"
+            job.result = json.dumps({
                 "document_set_id": document_set_id,
                 "file_count": len(uploads),
+                "file_names": [name for name, _ in uploads],
                 "sheet_count": sheet_count,
                 "position_count": position_count,
-            }
-        )
-        job.payload = None
-        session.commit()
-    except Exception as error:  # noqa: BLE001 - сохранить понятный статус ошибки фоновой задачи.
-        session.rollback()
-        _remove_document_set_data(session, document_set_id)
-        failed_job = session.get(Job, job_id)
-        if failed_job:
-            message = str(error) if isinstance(error, PdfValidationError) else "Не удалось обработать комплект"
-            failed_job.status, failed_job.progress, failed_job.message = "failed", 100, message
-            failed_job.payload = None
+            })
+            job.payload = None
             session.commit()
-        for target in created_paths:
-            target.unlink(missing_ok=True)
-    finally:
-        session.close()
+        except Exception as error:  # noqa: BLE001 - обновить состояние задачи и убрать неполный комплект.
+            session.rollback()
+            if document_set_id:
+                cleanup_paths.update(_clear_document_set_contents(session, document_set_id))
+                session.query(DocumentSet).filter(DocumentSet.id == document_set_id).delete(synchronize_session=False)
+            message = str(error) if isinstance(error, PdfValidationError) else error_message
+            job.status, job.progress, job.message = "failed", 100, message
+            job.payload = None
+            job.result = None
+            session.commit()
+            cleanup_paths.update(document_paths)
+        else:
+            cleanup_paths.update(previous_paths - document_paths)
+
+    cleanup_paths.update(path for _, path in staged)
+    for path in cleanup_paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("не удалось удалить временный файл %s", path, exc_info=True)
+
+
+def _process_document_set(session: Session, document_set_id: str, uploads: list[tuple[str, bytes]]) -> tuple[int, int]:
+    sheet_count = 0
+    position_count = 0
+    for safe_name, content in uploads:
+        target = settings.storage_dir / f"{document_set_id}-{safe_name}"
+        target.write_bytes(content)
+        session.add(StoredFile(document_set_id=document_set_id, original_name=safe_name, storage_path=str(target)))
+        for page in extract_pdf_pages(content):
+            sheet = Sheet(
+                document_set_id=document_set_id,
+                page_number=page.page_number,
+                code=page.code,
+                section=page.section,
+                mark=page.mark,
+                file_name=safe_name,
+            )
+            session.add(sheet)
+            session.flush()
+            candidates = extract_position_candidates(page)
+            position_count += len(candidates)
+            _store_position_candidates(session, sheet, candidates)
+            sheet_count += 1
+    if position_count == 0:
+        raise PdfValidationError(
+            "Не удалось извлечь ни одной позиции спецификации; комплект нельзя считать обработанным"
+        )
+    return sheet_count, position_count
+
+
+def _processing_document_set_ids(session: Session, project_id: str) -> set[str]:
+    ids: set[str] = set()
+    payloads = session.scalars(select(Job.payload).where(
+        Job.project_id == project_id,
+        Job.task_type == "process_document_set",
+        Job.status.in_(("queued", "running")),
+        Job.payload.is_not(None),
+    ))
+    for payload in payloads:
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("document_set_id"), str):
+            ids.add(data["document_set_id"])
+    return ids
 
 
 @app.get("/api/v1/projects/{project_id}/document-sets", response_model=list[DocumentSetOut])
 def list_document_sets(project_id: str, session: Session = Depends(get_session)) -> list[DocumentSetOut]:
     _project_or_404(session, project_id)
-    document_sets = list(session.scalars(select(DocumentSet).where(DocumentSet.project_id == project_id)))
-    return [
-        DocumentSetOut(
+    processing_ids = _processing_document_set_ids(session, project_id)
+    document_sets = [
+        item for item in session.scalars(select(DocumentSet).where(DocumentSet.project_id == project_id))
+        if item.id not in processing_ids
+    ]
+    upload_order: dict[str, list[str]] = {}
+    for job_result in session.scalars(select(Job.result).where(Job.project_id == project_id, Job.result.is_not(None))):
+        try:
+            result_data = json.loads(job_result)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(result_data, dict) and isinstance(result_data.get("file_names"), list):
+            upload_order[result_data.get("document_set_id", "")] = result_data["file_names"]
+    result: list[DocumentSetOut] = []
+    for document_set in document_sets:
+        stored_files = list(session.scalars(select(StoredFile).where(StoredFile.document_set_id == document_set.id)))
+        names = [item.original_name for item in stored_files]
+        ordered_names = upload_order.get(document_set.id)
+        if ordered_names is not None and sorted(ordered_names) == sorted(names):
+            names = ordered_names
+        result.append(DocumentSetOut(
             id=document_set.id,
             type=document_set.type,
-            file_count=len(list(session.scalars(select(StoredFile).where(StoredFile.document_set_id == document_set.id)))),
+            file_count=len(stored_files),
+            file_names=names,
             sheet_count=len(list(session.scalars(select(Sheet).where(Sheet.document_set_id == document_set.id)))),
             created_at=document_set.created_at,
+        ))
+    return result
+
+
+@app.delete("/api/v1/projects/{project_id}/document-sets/{document_set_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_document_set(project_id: str, document_set_id: str, session: Session = Depends(get_session)) -> Response:
+    _project_or_404(session, project_id)
+    document_set = session.get(DocumentSet, document_set_id)
+    if not document_set or document_set.project_id != project_id:
+        raise _not_found()
+
+    jobs = list(session.scalars(select(Job).where(Job.project_id == project_id)))
+    if any(job.status in {"queued", "running"} for job in jobs):
+        raise HTTPException(
+            status_code=409,
+            detail="Нельзя удалить комплект, пока выполняется задача проекта. Дождитесь её завершения.",
         )
-        for document_set in document_sets
-    ]
+
+    stored_paths = list(session.scalars(
+        select(StoredFile.storage_path).where(StoredFile.document_set_id == document_set_id)
+    ))
+    sheet_ids = list(session.scalars(select(Sheet.id).where(Sheet.document_set_id == document_set_id)))
+    position_ids = list(session.scalars(select(Position.id).where(Position.sheet_id.in_(sheet_ids)))) if sheet_ids else []
+    run_ids = list(session.scalars(
+        select(ComparisonRun.id).where(
+            ComparisonRun.project_id == project_id,
+            or_(ComparisonRun.left_document_set_id == document_set_id,
+                ComparisonRun.right_document_set_id == document_set_id),
+        )
+    ))
+
+    if run_ids:
+        session.query(MatchPair).filter(MatchPair.comparison_run_id.in_(run_ids)).delete(synchronize_session=False)
+    discrepancy_conditions = []
+    if run_ids:
+        discrepancy_conditions.append(Discrepancy.comparison_run_id.in_(run_ids))
+    if position_ids:
+        discrepancy_conditions.extend((
+            Discrepancy.left_position_id.in_(position_ids),
+            Discrepancy.right_position_id.in_(position_ids),
+        ))
+    if sheet_ids:
+        discrepancy_conditions.append(Discrepancy.sheet_id.in_(sheet_ids))
+    if discrepancy_conditions:
+        session.query(Discrepancy).filter(or_(*discrepancy_conditions)).delete(synchronize_session=False)
+    if run_ids:
+        session.query(ComparisonRun).filter(ComparisonRun.id.in_(run_ids)).delete(synchronize_session=False)
+    if position_ids:
+        session.query(Position).filter(Position.id.in_(position_ids)).delete(synchronize_session=False)
+    if sheet_ids:
+        session.query(Sheet).filter(Sheet.id.in_(sheet_ids)).delete(synchronize_session=False)
+    session.query(StoredFile).filter(StoredFile.document_set_id == document_set_id).delete(synchronize_session=False)
+    session.delete(document_set)
+
+    for job in jobs:
+        if not job.result:
+            continue
+        try:
+            result = json.loads(job.result)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(result, dict) and (
+            result.get("document_set_id") == document_set_id or result.get("comparison_run_id") in run_ids
+        ):
+            session.delete(job)
+    session.commit()
+
+    for stored_path in stored_paths:
+        Path(stored_path).unlink(missing_ok=True)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.get("/api/v1/projects/{project_id}/sheets", response_model=list[SheetOut])
@@ -466,6 +587,8 @@ def compare_document_sets(project_id: str, payload: ComparisonCreate, session: S
     left, right = session.get(DocumentSet, payload.left_document_set_id), session.get(DocumentSet, payload.right_document_set_id)
     if not left or not right or left.project_id != project_id or right.project_id != project_id:
         raise _not_found()
+    if {left.id, right.id} & _processing_document_set_ids(session, project_id):
+        raise HTTPException(status_code=409, detail="Комплект ещё обрабатывается. Дождитесь завершения загрузки.")
     if left.id == right.id:
         raise HTTPException(status_code=422, detail="Нельзя сравнивать комплект сам с собой")
     if left.type != "PD" or right.type != "RD":
@@ -897,29 +1020,73 @@ def export_protocol(
     run_id: str | None = Query(default=None),
     session: Session = Depends(get_session),
 ) -> Response:
-    _project_or_404(session, project_id)
-    statement = select(Discrepancy).where(Discrepancy.project_id == project_id)
+    project = _project_or_404(session, project_id)
     if run_id:
         run = session.get(ComparisonRun, run_id)
         if not run or run.project_id != project_id:
             raise _not_found()
-        statement = statement.where(Discrepancy.comparison_run_id == run_id)
     else:
-        latest = session.scalar(
+        run = session.scalar(
             select(ComparisonRun).where(ComparisonRun.project_id == project_id).order_by(ComparisonRun.created_at.desc())
         )
-        if latest:
-            statement = statement.where(Discrepancy.comparison_run_id == latest.id)
-    discrepancies = list(session.scalars(statement))
+    discrepancies = list(session.scalars(
+        select(Discrepancy).where(Discrepancy.comparison_run_id == run.id)
+    )) if run else []
+    type_order = {"parameter_mismatch": 0, "missing": 1, "extra": 2, "ambiguous_match": 3}
+    discrepancies.sort(key=lambda item: (type_order.get(item.type, 9), item.id))
     locations = _protocol_locations(session, discrepancies)
     position_details = _protocol_position_details(session, discrepancies)
+    context = _protocol_context(session, project, run)
+    position_sources = _protocol_sources(session, position_details)
     if format == "xlsx":
         return Response(
-            build_xlsx(discrepancies, locations, position_details),
+            build_xlsx(discrepancies, locations, position_details, context, position_sources),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": "attachment; filename=protocol.xlsx"},
         )
-    return Response(build_pdf(discrepancies, locations, position_details), media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=protocol.pdf"})
+    return Response(build_pdf(discrepancies, locations, position_details, context, position_sources), media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=protocol.pdf"})
+
+
+def _protocol_context(session: Session, project: Project, run: ComparisonRun | None) -> ProtocolContext:
+    files: list[SourceFile] = []
+    if run:
+        for kind, document_set_id in (("ПД / КР", run.left_document_set_id), ("РД / КЖ", run.right_document_set_id)):
+            stored = list(session.scalars(
+                select(StoredFile)
+                .where(StoredFile.document_set_id == document_set_id)
+                .order_by(StoredFile.original_name, StoredFile.id)
+            ))
+            sheets = list(session.scalars(select(Sheet).where(Sheet.document_set_id == document_set_id)))
+            sheet_counts = Counter(sheet.file_name for sheet in sheets)
+            position_counts = Counter()
+            if sheets:
+                sheet_by_id = {sheet.id: sheet.file_name for sheet in sheets}
+                for sheet_id in session.scalars(select(Position.sheet_id).where(Position.sheet_id.in_(sheet_by_id))):
+                    position_counts[sheet_by_id[sheet_id]] += 1
+            files.extend(
+                SourceFile(kind, item.original_name, sheet_counts[item.original_name], position_counts[item.original_name])
+                for item in stored
+            )
+    return ProtocolContext(project.name, run.id if run else None, run.created_at if run else None, datetime.now(UTC), tuple(files))
+
+
+def _protocol_sources(
+    session: Session,
+    position_details: dict[str, tuple[dict[str, object] | None, dict[str, object] | None]],
+) -> dict[str, tuple[PositionSource | None, PositionSource | None]]:
+    sheet_ids = {
+        side.get("sheet_id")
+        for pair in position_details.values()
+        for side in pair
+        if side and side.get("sheet_id")
+    }
+    sheets = {sheet.id: sheet for sheet in session.scalars(select(Sheet).where(Sheet.id.in_(sheet_ids)))} if sheet_ids else {}
+
+    def source(side: dict[str, object] | None) -> PositionSource | None:
+        sheet = sheets.get(side.get("sheet_id")) if side else None
+        return PositionSource(sheet.file_name, sheet.page_number) if sheet else None
+
+    return {item_id: (source(pair[0]), source(pair[1])) for item_id, pair in position_details.items()}
 
 
 def _project_or_404(session: Session, project_id: str) -> Project:
@@ -949,7 +1116,11 @@ def _discrepancy_key(item: Discrepancy) -> tuple[str | None, ...]:
 
 
 def _document_set_ids(session: Session, project_id: str, requested_id: str | None) -> list[str]:
-    ids = list(session.scalars(select(DocumentSet.id).where(DocumentSet.project_id == project_id)))
+    processing_ids = _processing_document_set_ids(session, project_id)
+    ids = [
+        item for item in session.scalars(select(DocumentSet.id).where(DocumentSet.project_id == project_id))
+        if item not in processing_ids
+    ]
     if requested_id:
         if requested_id not in ids:
             raise _not_found()
@@ -1014,6 +1185,7 @@ def _protocol_position_details(
                     "size": parsed.size,
                     "quantity": parsed.quantity,
                     "unit": parsed.unit,
+                    "sheet_id": parsed.sheet_id,
                 }
         position = positions.get(position_id) if position_id else None
         if position is None:
@@ -1025,6 +1197,7 @@ def _protocol_position_details(
             "size": position.size,
             "quantity": position.quantity,
             "unit": position.unit,
+            "sheet_id": position.sheet_id,
         }
 
     return {
@@ -1036,15 +1209,19 @@ def _protocol_position_details(
     }
 
 
-def _remove_document_set_data(session: Session, document_set_id: str) -> None:
-    """удалить неполные записи после ошибки фоновой обработки."""
+def _clear_document_set_contents(session: Session, document_set_id: str) -> set[Path]:
+    """убрать записи файлов, листов и позиций из текущей транзакции."""
+    paths = {
+        Path(path) for path in session.scalars(
+            select(StoredFile.storage_path).where(StoredFile.document_set_id == document_set_id)
+        )
+    }
     sheet_ids = list(session.scalars(select(Sheet.id).where(Sheet.document_set_id == document_set_id)))
     if sheet_ids:
         session.query(Position).filter(Position.sheet_id.in_(sheet_ids)).delete(synchronize_session=False)
     session.query(Sheet).filter(Sheet.document_set_id == document_set_id).delete(synchronize_session=False)
     session.query(StoredFile).filter(StoredFile.document_set_id == document_set_id).delete(synchronize_session=False)
-    session.query(DocumentSet).filter(DocumentSet.id == document_set_id).delete(synchronize_session=False)
-    session.commit()
+    return paths
 
 
 def _store_position_candidates(session: Session, sheet: Sheet, candidates: list[object]) -> None:

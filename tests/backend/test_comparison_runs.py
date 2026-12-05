@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from test_api import _upload_set
+
 from app.database import SessionLocal
 from app.models import DocumentSet, Position, Sheet
-from test_api import _upload_set
 
 
 def _comparison(client, project_id: str, pd_id: str, rd_id: str) -> dict:

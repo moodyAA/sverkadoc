@@ -5,6 +5,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
+from app.services.pdf_tables import TableRow, Word, extract_table_rows
+
 
 class PdfValidationError(ValueError):
     pass
@@ -27,6 +29,7 @@ class ExtractedPage:
     section: str | None
     mark: str | None
     blocks: tuple[ExtractedBlock, ...]
+    table_positions: tuple["PositionCandidate", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,12 @@ class PositionCandidate:
     confidence: float
     block: ExtractedBlock
     source_text: str
+
+
+@dataclass(frozen=True)
+class PopplerPage:
+    blocks: tuple[ExtractedBlock, ...]
+    words: tuple[Word, ...]
 
 
 _MARK_RE = re.compile(
@@ -61,18 +70,26 @@ _MARK_LABEL_RE = re.compile(r"\bмарка\s*[:№-]\s*([А-ЯA-Z0-9][А-ЯA-Z0-
 
 
 def extract_position_candidates(page: ExtractedPage) -> list[PositionCandidate]:
-    """найти строки спецификации в текстовых блоках pdf.
+    """взять строки из таблицы и проверить отдельные строки за её пределами.
 
-    в pdf из autocad границы ячеек часто теряются. поэтому парсер принимает
-    только строки с понятной маркой и строительным обозначением, чтобы не
-    считать обычный текст позицией.
+    если на листе есть таблица, вне неё принимаем лишь явно разделённые поля.
+    размеры и примечания рядом с чертежом не считаем позициями.
     """
-    candidates: list[PositionCandidate] = []
-    seen: set[tuple[str, str]] = set()
+    candidates = list(page.table_positions)
+    if candidates and not any("|" in block.text or ";" in block.text for block in page.blocks):
+        return candidates
+    seen = {(candidate.mark.casefold(), candidate.name.casefold()) for candidate in candidates}
     for row in _candidate_rows(page.blocks):
         line = re.sub(r"\s+", " ", row.text).strip()
-        candidate = _candidate_from_line(line, row)
+        candidate = _candidate_from_line(line, row, allow_inferred=not page.table_positions)
         if candidate is None:
+            continue
+        x, y = row.x + row.width / 2, row.y + row.height / 2
+        if any(
+            table.block.x <= x <= table.block.x + table.block.width
+            and table.block.y <= y <= table.block.y + table.block.height
+            for table in page.table_positions
+        ):
             continue
         key = (candidate.mark.casefold(), candidate.name.casefold())
         if key in seen:
@@ -137,7 +154,7 @@ def _join_blocks(blocks: list[ExtractedBlock]) -> ExtractedBlock:
     )
 
 
-def _candidate_from_line(line: str, block: ExtractedBlock) -> PositionCandidate | None:
+def _candidate_from_line(line: str, block: ExtractedBlock, *, allow_inferred: bool) -> PositionCandidate | None:
     cells = [value.strip() for value in re.split(r"\s*[;|]\s*", line) if value.strip()]
     if len(cells) >= 6 and _is_mark(cells[0]):
         quantity = _parse_number(cells[4])
@@ -155,6 +172,8 @@ def _candidate_from_line(line: str, block: ExtractedBlock) -> PositionCandidate 
             source_text=line,
         )
 
+    if not allow_inferred:
+        return None
     match = _MARK_RE.match(line)
     if not match:
         return None
@@ -163,7 +182,10 @@ def _candidate_from_line(line: str, block: ExtractedBlock) -> PositionCandidate 
         return None
     if not _DETAIL_RE.search(rest):
         return None
-    trailing = re.search(r"(?P<quantity>\d+(?:[.,]\d+)?)\s+(?P<mass>\d+(?:[.,]\d+)?)\s*$", rest)
+    trailing = re.search(
+        r"(?<![\w.,+\-–—])(?P<quantity>\d+(?:[.,]\d+)?)\s+(?P<mass>\d+(?:[.,]\d+)?)\s*$",
+        rest,
+    )
     quantity = _parse_number(trailing.group("quantity")) if trailing else None
     quantity_is_size = bool(trailing and rest[: trailing.start()].rstrip().endswith("="))
     if quantity_is_size:
@@ -175,25 +197,56 @@ def _candidate_from_line(line: str, block: ExtractedBlock) -> PositionCandidate 
     if quantity_is_size and trailing:
         row_text = f"{row_text}{trailing.group('quantity')}"
     row_text = re.sub(r"^(?:\d+\s+)+(?=[^\d\s])", "", row_text).strip()
-    size_match = re.search(r"(?:L\s*=\s*[^ ]+|\d+(?:[.,]\d+)?\s*[xх×]\s*[^,; ]+)", row_text, re.IGNORECASE)
-    material_match = re.search(
-        r"(?:бетон\s*(?:класса\s*)?[A-ZА-Я]?\d{1,3}|[A-ZА-Я]\s*[-]?\s*\d{2,3}(?!\d)|ГОСТ\s*\d[\d.-]*)",
-        row_text,
-        flags=re.IGNORECASE,
+    # размер на чертеже без названия или обозначения детали не является позицией.
+    without_length = re.sub(
+        r"\bL\s*=\s*\d+(?:[.,]\d+)?(?:\s*(?:мм|см|м)\b)?", "", row_text, flags=re.IGNORECASE
     )
+    if not re.search(r"[А-ЯЁA-Z]", without_length, flags=re.IGNORECASE):
+        return None
+    size, material = _position_attributes(row_text)
     # количество уже найдено, поэтому для такой строки задана одна оценка.
     # это оценка по правилам, а не вероятность правильного распознавания.
     confidence = 0.72
     return PositionCandidate(
         mark=mark,
         name=row_text[:255],
-        material=material_match.group(0)[:255] if material_match else None,
-        size=size_match.group(0)[:120] if size_match else None,
+        material=material,
+        size=size,
         quantity=quantity,
         unit=unit,
         confidence=confidence,
         block=block,
         source_text=line,
+    )
+
+
+def _position_attributes(name: str, designation: str = "") -> tuple[str | None, str | None]:
+    size = _match(r"(?:L\s*=\s*[^ ]+|\d+(?:[.,]\d+)?\s*[xх×]\s*[^,; ]+)", name)
+    material = _match(
+        r"(?:бетон\s*(?:класса\s*)?[A-ZА-Я]?\d{1,3}|\bБСГ\s+[ВB]\d+(?:[.,]\d+)?"
+        r"|[A-ZА-Я]\s*[-]?\s*\d{2,3}(?!\d)|ГОСТ\s*\d[\d.-]*)",
+        f"{name} {designation}",
+    )
+    return (size[:120] if size else None, material[:255] if material else None)
+
+
+def _table_candidate(row: TableRow, page_width: float, page_height: float) -> PositionCandidate:
+    x0, y0, x1, y1 = row.bounds
+    left = max(0.0, min(1.0, x0 / page_width))
+    top = max(0.0, min(1.0, y0 / page_height))
+    right = max(left, min(1.0, x1 / page_width))
+    bottom = max(top, min(1.0, y1 / page_height))
+    size, material = _position_attributes(row.name, row.designation)
+    return PositionCandidate(
+        mark=row.mark,
+        name=row.name[:255],
+        material=material,
+        size=size,
+        quantity=row.quantity,
+        unit=row.unit,
+        confidence=0.9 if row.unit else 0.72,
+        block=ExtractedBlock(row.source_text, left, top, right - left, bottom - top),
+        source_text=row.source_text,
     )
 
 
@@ -224,7 +277,8 @@ def extract_pdf_pages(content: bytes) -> list[ExtractedPage]:
         poppler_pages = _extract_poppler_pages(content)
         pages = []
         for number, page in enumerate(document, start=1):
-            poppler_blocks = poppler_pages.get(number, ())
+            poppler_page = poppler_pages.get(number)
+            poppler_blocks = poppler_page.blocks if poppler_page else ()
             text = "\n".join(block.text for block in poppler_blocks).strip()
             if not text:
                 text = page.get_text("text").strip()
@@ -235,6 +289,11 @@ def extract_pdf_pages(content: bytes) -> list[ExtractedPage]:
             if not blocks:
                 blocks = _extract_pymupdf_line_blocks(page, page_rect)
             code, section, mark = extract_sheet_metadata(tuple(blocks))
+            table_rows = extract_table_rows(page)
+            if not table_rows and poppler_page:
+                # перенести координаты слов poppler на размеры той же страницы pymupdf.
+                words = [word.scale(page_rect.width, page_rect.height) for word in poppler_page.words]
+                table_rows = extract_table_rows(page, words)
             pages.append(
                 ExtractedPage(
                     page_number=number,
@@ -243,6 +302,9 @@ def extract_pdf_pages(content: bytes) -> list[ExtractedPage]:
                     section=section,
                     mark=mark,
                     blocks=tuple(blocks),
+                    table_positions=tuple(
+                        _table_candidate(row, page_rect.width, page_rect.height) for row in table_rows
+                    ),
                 )
             )
     finally:
@@ -252,7 +314,7 @@ def extract_pdf_pages(content: bytes) -> list[ExtractedPage]:
     return pages
 
 
-def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ...]]:
+def _extract_poppler_pages(content: bytes) -> dict[int, PopplerPage]:
     """использовать poppler, если pymupdf неверно читает шрифты autocad."""
     if shutil.which("pdftotext") is None:
         return {}
@@ -262,7 +324,7 @@ def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ..
             temporary.write(content)
             temporary_path = temporary.name
         result = subprocess.run(
-            ["pdftotext", "-bbox-layout", "-enc", "UTF-8", temporary_path, "-"],
+            ["pdftotext", "-bbox-layout", "-cropbox", "-enc", "UTF-8", temporary_path, "-"],
             capture_output=True,
             check=False,
             timeout=20,
@@ -281,7 +343,7 @@ def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ..
             except OSError:
                 pass
 
-    pages: dict[int, tuple[ExtractedBlock, ...]] = {}
+    pages: dict[int, PopplerPage] = {}
     page_nodes = root.findall(".//{*}page")
     if not page_nodes:
         page_nodes = root.findall(".//page")
@@ -289,6 +351,7 @@ def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ..
         page_width = float(page_node.attrib.get("width", "1")) or 1.0
         page_height = float(page_node.attrib.get("height", "1")) or 1.0
         blocks: list[ExtractedBlock] = []
+        page_words: list[Word] = []
         line_nodes = page_node.findall(".//{*}line")
         if not line_nodes:
             line_nodes = page_node.findall(".//line")
@@ -298,6 +361,15 @@ def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ..
             values = [value for value in values if value]
             if not values:
                 continue
+            for word in words:
+                word_text = " ".join(word.itertext()).strip()
+                if word_text:
+                    page_words.append(Word(word_text, (
+                        float(word.attrib.get("xMin", "0")) / page_width,
+                        float(word.attrib.get("yMin", "0")) / page_height,
+                        float(word.attrib.get("xMax", "0")) / page_width,
+                        float(word.attrib.get("yMax", "0")) / page_height,
+                    )))
             x_min = float(line_node.attrib.get("xMin", "0"))
             y_min = float(line_node.attrib.get("yMin", "0"))
             x_max = float(line_node.attrib.get("xMax", str(x_min)))
@@ -311,7 +383,7 @@ def _extract_poppler_pages(content: bytes) -> dict[int, tuple[ExtractedBlock, ..
                     height=max(0.0, min(1.0, (y_max - y_min) / page_height)),
                 )
             )
-        pages[page_number] = tuple(_merge_aligned_blocks(blocks))
+        pages[page_number] = PopplerPage(tuple(_merge_aligned_blocks(blocks)), tuple(page_words))
     return pages
 
 
