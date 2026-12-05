@@ -101,12 +101,14 @@ docker compose --profile docker-db up --build -d
 
 ## Ручная проверка на PDF
 
-Для проверки функционала используйте два PDF проектной документации
-(`razdel_pd_4_1_357_20_kr1.pdf` и `razdel_pd_4_2_357_20_kr2.pdf`) и один PDF
-рабочей документации (`357_20_kzh.pdf`) из локальной папки `test_pdfs/`, если
-она есть в вашей копии проекта. Для быстрого прогона из чистого клона можно
-взять [pd-check.pdf](tests/fixtures/pd-check.pdf) как ПД и
-[rd-check.pdf](tests/fixtures/rd-check.pdf) как РД.
+Для проверки функционала используйте комплекты из [test_pdfs](test_pdfs/):
+
+- ПД / КР — [раздел 4.1](test_pdfs/PD-KR/razdel_pd_4_1_357_20_kr1.pdf) и
+  [раздел 4.2](test_pdfs/PD-KR/razdel_pd_4_2_357_20_kr2.pdf).
+- РД / КЖ — [комплект КЖ](test_pdfs/RD-KZH/357_20_kzh.pdf).
+
+Для быстрого прогона можно взять [pd-check.pdf](tests/fixtures/pd-check.pdf)
+как ПД и [rd-check.pdf](tests/fixtures/rd-check.pdf) как РД.
 
 1. Создайте проект. Добавьте ПД в поле «Проектная документация», РД — в поле
    «Рабочая документация». Нажмите «Загрузить и обработать».
